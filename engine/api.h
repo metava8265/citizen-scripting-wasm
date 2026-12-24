@@ -389,10 +389,47 @@ namespace engine
                         return succeed(std::move(*value));
                 }
 
-                inline bool metaSet(std::string bag, std::string_view key, Value value)
+                inline bool metaSet(std::string bag, std::string_view key, Value value, std::string_view seen)
                 {
-                        std::optional<Value> done = service("state.set", { std::move(bag), std::string(key), std::move(value), "everyone" });
+                        std::optional<Value> done = service("state.set", { std::move(bag), std::string(key), std::move(value), std::string(seen) });
                         return done && done->asBool() ? succeed(true) : fail("permission");
+                }
+
+                inline bool metaHas(std::string bag, std::string_view key)
+                {
+                        std::optional<Value> found = service("state.has", { std::move(bag), std::string(key) });
+                        return found ? succeed(found->asBool()) : fail("not-found");
+                }
+
+                inline std::vector<std::string> metaKeys(std::string bag)
+                {
+                        std::optional<Value> list = service("state.keys", { std::move(bag) });
+                        return list ? succeed(to<std::vector<std::string>>(*list)) : (fail("not-found"), std::vector<std::string>{});
+                }
+
+                template<typename T>
+                std::optional<T> playerValue(int player, std::string_view name)
+                {
+                        if (!playerExists(player))
+                        {
+                                return missing<T>("not-found");
+                        }
+                        return succeed(std::optional<T>(to<T>(ask("players", name, { player }))));
+                }
+
+                inline bool playerFlag(int player, std::string_view name)
+                {
+                        return playerExists(player) ? succeed(ask("players", name, { player }).asBool()) : fail("not-found");
+                }
+
+                inline bool playerAction(int player, std::string_view name, Args args)
+                {
+                        if (!playerExists(player))
+                        {
+                                return fail("not-found");
+                        }
+                        args.insert(args.begin(), player);
+                        return ask("players", name, args).asBool() ? succeed(true) : fail("invalid");
                 }
 
                 inline std::optional<VehicleModSlot> modSlot(int64_t netId, int slot)
@@ -695,6 +732,37 @@ namespace engine
         inline bool resourceFileExists(std::string_view path)
         {
                 return readResourceFile(path).has_value();
+        }
+
+        inline std::optional<std::string> readResourceFile(std::string_view resource, std::string_view path)
+        {
+                std::optional<Value> file = detail::service("resources.loadFile", { std::string(resource), std::string(path), true });
+                return file && !file->isNil() ? detail::succeed(std::optional<std::string>(file->asText())) : detail::missing<std::string>("not-found");
+        }
+
+        inline bool resourceFileExists(std::string_view resource, std::string_view path)
+        {
+                return readResourceFile(resource, path).has_value();
+        }
+
+        inline int64_t getUptime()
+        {
+                return detail::ask("server", "uptime", {}).asInt();
+        }
+
+        inline std::string getHostname()
+        {
+                return detail::ask("server", "hostname", {}).asText();
+        }
+
+        inline int getMaxPlayers()
+        {
+                return (int)detail::ask("server", "maxPlayers", {}).asInt();
+        }
+
+        inline bool isInWorld(Vector3 position)
+        {
+                return std::isfinite(position.x) && std::isfinite(position.y) && std::isfinite(position.z) && position.x >= -16000.0f && position.x <= 16000.0f && position.y >= -16000.0f && position.y <= 16000.0f && position.z >= -1000.0f && position.z <= 3000.0f;
         }
 
         inline std::string gameType()
@@ -1322,19 +1390,49 @@ namespace engine
                 return detail::metaGet("global", key);
         }
 
-        inline bool setPlayerMeta(int playerId, std::string_view key, Value value)
+        inline bool setPlayerMeta(int playerId, std::string_view key, Value value, std::string_view seen = "everyone")
         {
-                return detail::metaSet("player:" + std::to_string(playerId), key, std::move(value));
+                return detail::metaSet("player:" + std::to_string(playerId), key, std::move(value), seen);
         }
 
-        inline bool setEntityMeta(int64_t netId, std::string_view key, Value value)
+        inline bool setEntityMeta(int64_t netId, std::string_view key, Value value, std::string_view seen = "everyone")
         {
-                return detail::metaSet("entity:" + std::to_string(netId), key, std::move(value));
+                return detail::metaSet("entity:" + std::to_string(netId), key, std::move(value), seen);
         }
 
-        inline bool setGlobalMeta(std::string_view key, Value value)
+        inline bool setGlobalMeta(std::string_view key, Value value, std::string_view seen = "everyone")
         {
-                return detail::metaSet("global", key, std::move(value));
+                return detail::metaSet("global", key, std::move(value), seen);
+        }
+
+        inline bool hasPlayerMeta(int playerId, std::string_view key)
+        {
+                return detail::metaHas("player:" + std::to_string(playerId), key);
+        }
+
+        inline bool hasEntityMeta(int64_t netId, std::string_view key)
+        {
+                return detail::metaHas("entity:" + std::to_string(netId), key);
+        }
+
+        inline bool hasGlobalMeta(std::string_view key)
+        {
+                return detail::metaHas("global", key);
+        }
+
+        inline std::vector<std::string> getPlayerMetaKeys(int playerId)
+        {
+                return detail::metaKeys("player:" + std::to_string(playerId));
+        }
+
+        inline std::vector<std::string> getEntityMetaKeys(int64_t netId)
+        {
+                return detail::metaKeys("entity:" + std::to_string(netId));
+        }
+
+        inline std::vector<std::string> getGlobalMetaKeys()
+        {
+                return detail::metaKeys("global");
         }
 
         inline Off onMetaChange(std::function<void(const std::string & scope, std::optional<int64_t> target, const std::string & key, const Value & value, std::optional<int> source)> handler, MetaFilter filter = {})

@@ -23,32 +23,6 @@ namespace engine
                 return out;
         }
 
-        namespace server
-        {
-                inline int64_t uptime()
-                {
-                        return detail::ask("server", "uptime", {}).asInt();
-                }
-
-                inline std::string hostname()
-                {
-                        return detail::ask("server", "hostname", {}).asText();
-                }
-
-                inline int maxPlayers()
-                {
-                        return (int)detail::ask("server", "maxPlayers", {}).asInt();
-                }
-        }
-
-        namespace world
-        {
-                inline bool contains(float x, float y, float z)
-                {
-                        return std::isfinite(x) && std::isfinite(y) && std::isfinite(z) && x >= -16000.0f && x <= 16000.0f && y >= -16000.0f && y <= 16000.0f && z >= -1000.0f && z <= 3000.0f;
-                }
-        }
-
         namespace resources
         {
                 struct FileStat
@@ -57,12 +31,6 @@ namespace engine
                         int64_t size = 0;
                         int64_t modifiedMs = 0;
                 };
-
-                inline std::optional<std::string> loadFile(std::string_view resource, std::string_view path)
-                {
-                        std::optional<Value> file = detail::service("resources.loadFile", { std::string(resource), std::string(path), true });
-                        return file && !file->isNil() ? std::optional<std::string>(file->asText()) : std::nullopt;
-                }
 
                 inline bool saveFile(std::string_view path, std::string_view bytes)
                 {
@@ -122,45 +90,6 @@ namespace engine
                 }
         }
 
-        namespace state
-        {
-                inline bool set(std::string_view bag, std::string_view key, Value value, std::string_view seen = "everyone")
-                {
-                        std::optional<Value> done = detail::service("state.set", { std::string(bag), std::string(key), std::move(value), std::string(seen) });
-                        return done && done->asBool();
-                }
-
-                inline Value get(std::string_view bag, std::string_view key)
-                {
-                        return detail::service("state.get", { std::string(bag), std::string(key) }).value_or(Value());
-                }
-
-                inline bool has(std::string_view bag, std::string_view key)
-                {
-                        std::optional<Value> found = detail::service("state.has", { std::string(bag), std::string(key) });
-                        return found && found->asBool();
-                }
-
-                inline std::vector<std::string> keys(std::string_view bag)
-                {
-                        std::optional<Value> list = detail::service("state.keys", { std::string(bag) });
-                        return list ? to<std::vector<std::string>>(*list) : std::vector<std::string>{};
-                }
-
-                inline Off onChange(std::optional<std::string> bag, std::optional<std::string> key, std::function<void(const std::string & bag, const std::string & key, const Value & value, const std::string & by)> handler)
-                {
-                        uint64_t id = detail::listen(0, false, "@state", detail::Listener{ 0, [bag, key, handler](int, const Args & args)
-                        {
-                                std::string changedBag = argument<std::string>(args, 0), changedKey = argument<std::string>(args, 1);
-                                if ((!bag || changedBag == *bag || changedBag.starts_with(*bag + ":")) && (!key || changedKey == *key))
-                                {
-                                        handler(changedBag, changedKey, args.size() > 2 ? args[2] : Value(), argument<std::string>(args, 3));
-                                }
-                        }, nullptr });
-                        return [id] { return detail::unlisten(0, false, "@state", id); };
-                }
-        }
-
         namespace players
         {
                 struct State
@@ -181,191 +110,176 @@ namespace engine
                         int64_t lastHeard = 0;
                 };
 
-                template<typename... T>
-                Value invoke(std::string_view name, T &&... args)
-                {
-                        return detail::ask("players", name, Args{ Value(std::forward<T>(args))... });
-                }
-
                 struct Deferral
                 {
                         int player = 0;
 
                         bool defer() const
                         {
-                                return invoke("deferConnecting", player).asBool();
+                                return detail::playerAction(player, "deferConnecting", {});
                         }
 
                         bool update(std::string_view text) const
                         {
-                                return invoke("updateConnecting", player, std::string(text)).asBool();
+                                return detail::playerAction(player, "updateConnecting", { std::string(text) });
                         }
 
                         bool done() const
                         {
-                                return invoke("doneConnecting", player).asBool();
+                                return detail::playerAction(player, "doneConnecting", {});
                         }
 
                         bool refuse(std::string_view reason = "") const
                         {
-                                return invoke("refuseConnecting", player, std::string(reason)).asBool();
+                                return detail::playerAction(player, "refuseConnecting", { std::string(reason) });
                         }
                 };
 
-                inline int count()
-                {
-                        return (int)invoke("count").asInt();
-                }
-
                 inline bool exists(int player)
                 {
-                        return invoke("exists", player).asBool();
+                        return detail::playerExists(player);
                 }
 
                 inline bool admin(int player)
                 {
-                        return invoke("admin", player).asBool();
-                }
-
-                inline bool kick(int player, std::string_view reason = "")
-                {
-                        return invoke("kick", player, std::string(reason)).asBool();
-                }
-
-                inline std::optional<Vector3> position(int player)
-                {
-                        return invoke("position", player).asVector3();
-                }
-
-                inline float heading(int player)
-                {
-                        return (float)invoke("heading", player).asFloat();
+                        return detail::playerFlag(player, "admin");
                 }
 
                 inline bool inVehicle(int player)
                 {
-                        return invoke("inVehicle", player).asBool();
-                }
-
-                inline int seat(int player)
-                {
-                        return (int)invoke("seat", player).asInt();
+                        return detail::playerFlag(player, "inVehicle");
                 }
 
                 inline bool dead(int player)
                 {
-                        return invoke("dead", player).asBool();
-                }
-
-                inline int health(int player)
-                {
-                        return (int)invoke("health", player).asInt();
-                }
-
-                inline int armour(int player)
-                {
-                        return (int)invoke("armour", player).asInt();
-                }
-
-                inline int model(int player)
-                {
-                        return (int)invoke("model", player).asInt();
-                }
-
-                inline int weapon(int player)
-                {
-                        return (int)invoke("weapon", player).asInt();
-                }
-
-                inline int ammo(int player)
-                {
-                        return (int)invoke("ammo", player).asInt();
-                }
-
-                inline int clip(int player)
-                {
-                        return (int)invoke("clip", player).asInt();
-                }
-
-                inline int64_t lastHeard(int player)
-                {
-                        return invoke("lastHeard", player).asInt();
-                }
-
-                inline int vehicleModel(int player)
-                {
-                        return (int)invoke("vehicleModel", player).asInt();
-                }
-
-                inline std::optional<Vector3> vehiclePosition(int player)
-                {
-                        return invoke("vehiclePosition", player).asVector3();
-                }
-
-                inline std::string vehicleType(int player)
-                {
-                        return invoke("vehicleType", player).asText();
-                }
-
-                inline bool teleport(int player, Vector3 position, std::optional<float> heading = std::nullopt)
-                {
-                        return invoke("teleport", player, position.x, position.y, position.z, Value(heading)).asBool();
-                }
-
-                inline bool setHealth(int player, int health)
-                {
-                        return invoke("setHealth", player, health).asBool();
-                }
-
-                inline bool setArmour(int player, int armour)
-                {
-                        return invoke("setArmour", player, armour).asBool();
-                }
-
-                inline bool setProofs(int player, int flags)
-                {
-                        return invoke("setProofs", player, flags).asBool();
-                }
-
-                inline bool setModel(int player, Value model)
-                {
-                        return invoke("setModel", player, std::move(model)).asBool();
-                }
-
-                inline bool giveWeapon(int player, Value weapon, int ammo, bool equip = false)
-                {
-                        return invoke("giveWeapon", player, std::move(weapon), ammo, equip).asBool();
-                }
-
-                inline bool allowWeapon(int player, Value weapon, bool allow)
-                {
-                        return invoke("allowWeapon", player, std::move(weapon), allow).asBool();
-                }
-
-                inline bool removeWeapon(int player, Value weapon)
-                {
-                        return invoke("removeWeapon", player, std::move(weapon)).asBool();
-                }
-
-                inline bool removeAllWeapons(int player)
-                {
-                        return invoke("removeAllWeapons", player).asBool();
-                }
-
-                inline bool setAmmo(int player, Value weapon, int ammo)
-                {
-                        return invoke("setAmmo", player, std::move(weapon), ammo).asBool();
+                        return detail::playerFlag(player, "dead");
                 }
 
                 inline bool hasWaypoint(int player)
                 {
-                        return invoke("hasWaypoint", player).asBool();
+                        return detail::playerFlag(player, "hasWaypoint");
+                }
+
+                inline std::optional<Vector3> position(int player)
+                {
+                        return detail::playerExists(player) ? detail::succeed(detail::ask("players", "position", { player }).asVector3()) : detail::missing<Vector3>("not-found");
+                }
+
+                inline std::optional<Vector3> vehiclePosition(int player)
+                {
+                        std::optional<Vector3> at = detail::playerExists(player) ? detail::ask("players", "vehiclePosition", { player }).asVector3() : std::nullopt;
+                        return at ? detail::succeed(at) : detail::missing<Vector3>("not-found");
                 }
 
                 inline std::optional<Vector2> waypoint(int player)
                 {
-                        std::optional<Vector3> at = invoke("waypoint", player).asVector3();
-                        return at ? std::optional<Vector2>(Vector2{ at->x, at->y }) : std::nullopt;
+                        std::optional<Vector3> at = detail::playerExists(player) ? detail::ask("players", "waypoint", { player }).asVector3() : std::nullopt;
+                        return at ? detail::succeed(std::optional<Vector2>(Vector2{ at->x, at->y })) : detail::missing<Vector2>("not-found");
+                }
+
+                inline std::optional<float> heading(int player)
+                {
+                        return detail::playerValue<float>(player, "heading");
+                }
+
+                inline std::optional<int> seat(int player)
+                {
+                        return detail::playerValue<int>(player, "seat");
+                }
+
+                inline std::optional<int> health(int player)
+                {
+                        return detail::playerValue<int>(player, "health");
+                }
+
+                inline std::optional<int> armour(int player)
+                {
+                        return detail::playerValue<int>(player, "armour");
+                }
+
+                inline std::optional<int> model(int player)
+                {
+                        return detail::playerValue<int>(player, "model");
+                }
+
+                inline std::optional<int> weapon(int player)
+                {
+                        return detail::playerValue<int>(player, "weapon");
+                }
+
+                inline std::optional<int> ammo(int player)
+                {
+                        return detail::playerValue<int>(player, "ammo");
+                }
+
+                inline std::optional<int> clip(int player)
+                {
+                        return detail::playerValue<int>(player, "clip");
+                }
+
+                inline std::optional<int64_t> lastHeard(int player)
+                {
+                        return detail::playerValue<int64_t>(player, "lastHeard");
+                }
+
+                inline std::optional<int> vehicleModel(int player)
+                {
+                        return detail::playerValue<int>(player, "vehicleModel");
+                }
+
+                inline std::optional<std::string> vehicleType(int player)
+                {
+                        return detail::playerValue<std::string>(player, "vehicleType");
+                }
+
+                inline bool kick(int player, std::string_view reason = "")
+                {
+                        return detail::playerAction(player, "kick", { std::string(reason) });
+                }
+
+                inline bool teleport(int player, Vector3 position, std::optional<float> heading = std::nullopt)
+                {
+                        return detail::playerAction(player, "teleport", { position.x, position.y, position.z, Value(heading) });
+                }
+
+                inline bool setHealth(int player, int health)
+                {
+                        return detail::playerAction(player, "setHealth", { health });
+                }
+
+                inline bool setArmour(int player, int armour)
+                {
+                        return detail::playerAction(player, "setArmour", { armour });
+                }
+
+                inline bool setProofs(int player, int flags)
+                {
+                        return detail::playerAction(player, "setProofs", { flags });
+                }
+
+                inline bool giveWeapon(int player, Value weapon, int ammo, bool equip = false)
+                {
+                        return detail::playerAction(player, "giveWeapon", { std::move(weapon), ammo, equip });
+                }
+
+                inline bool allowWeapon(int player, Value weapon, bool allow)
+                {
+                        return detail::playerAction(player, "allowWeapon", { std::move(weapon), allow });
+                }
+
+                inline bool removeWeapon(int player, Value weapon)
+                {
+                        return detail::playerAction(player, "removeWeapon", { std::move(weapon) });
+                }
+
+                inline bool removeAllWeapons(int player)
+                {
+                        return detail::playerAction(player, "removeAllWeapons", {});
+                }
+
+                inline bool setAmmo(int player, Value weapon, int ammo)
+                {
+                        return detail::playerAction(player, "setAmmo", { std::move(weapon), ammo });
                 }
 
                 inline std::optional<State> state(int player)
@@ -373,10 +287,10 @@ namespace engine
                         std::optional<Value> found = detail::service("players.state", { player });
                         if (!found || !found->isMap())
                         {
-                                return std::nullopt;
+                                return detail::missing<State>("not-found");
                         }
                         const Value & s = *found;
-                        return State{ s["position"].asVector3(), (float)s["heading"].asFloat(), (int)s["health"].asInt(), (int)s["armour"].asInt(), (int)s["model"].asInt(), (int)s["weapon"].asInt(), (int)s["ammo"].asInt(), (int)s["clip"].asInt(), s["dead"].asBool(), s["inVehicle"].asBool(), (int)s["seat"].asInt(), (int)s["vehicleModel"].asInt(), s["vehicleType"].asText(), s["lastHeard"].asInt() };
+                        return detail::succeed(std::optional<State>(State{ s["position"].asVector3(), (float)s["heading"].asFloat(), (int)s["health"].asInt(), (int)s["armour"].asInt(), (int)s["model"].asInt(), (int)s["weapon"].asInt(), (int)s["ammo"].asInt(), (int)s["clip"].asInt(), s["dead"].asBool(), s["inVehicle"].asBool(), (int)s["seat"].asInt(), (int)s["vehicleModel"].asInt(), s["vehicleType"].asText(), s["lastHeard"].asInt() }));
                 }
 
                 inline Off onJoining(std::function<void(int player, std::string name, std::string identifier)> handler)
@@ -461,14 +375,15 @@ namespace engine
 
         namespace colshapes
         {
-                inline int createSphere(Vector3 center, float radius)
+                inline std::optional<int> createSphere(Vector3 center, float radius)
                 {
-                        return (int)detail::ask("colshapes", "createSphere", { center.x, center.y, center.z, radius }).asInt();
+                        int colshape = (int)detail::ask("colshapes", "createSphere", { center.x, center.y, center.z, radius }).asInt();
+                        return colshape > 0 ? detail::succeed(std::optional<int>(colshape)) : detail::missing<int>("invalid");
                 }
 
                 inline bool destroy(int colshape)
                 {
-                        return detail::ask("colshapes", "destroy", { colshape }).asBool();
+                        return detail::ask("colshapes", "destroy", { colshape }).asBool() ? detail::succeed(true) : detail::fail("not-found");
                 }
 
                 inline bool exists(int colshape)
