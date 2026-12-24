@@ -1341,6 +1341,7 @@ extern "C" __attribute__((visibility("default"))) const IScriptRuntime * ScriptP
         std::filesystem::path cache = std::filesystem::path(host->folder) / "cache";
         std::error_code error;
         std::filesystem::create_directories(cache, error);
+        std::filesystem::permissions(cache, std::filesystem::perms::owner_all, std::filesystem::perm_options::replace, error);
         std::vector<std::filesystem::directory_entry> folders;
         for (const auto & entry : std::filesystem::directory_iterator(cache, error))
         {

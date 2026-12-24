@@ -743,15 +743,41 @@ wasmtime_module_t * LoadWasmFile(const std::string & path, const std::string & r
         close(fd);
         std::string compiled = compiledStem + "-" + Fnv(bytes) + ".cwasm";
         wasmtime_module_t * module = nullptr;
-        if (access(compiled.c_str(), R_OK) == 0)
+        if (int saved = open(compiled.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC); saved >= 0)
         {
-                wasmtime_error_t * failed = wasmtime_module_deserialize_file(WasmEngine(), compiled.c_str(), &module);
-                if (!failed)
+                auto owned = [](const struct stat & status) { return status.st_uid == geteuid() && !(status.st_mode & (S_IWGRP | S_IWOTH)); };
+                struct stat status;
+                bool trusted = fstat(saved, &status) == 0 && S_ISREG(status.st_mode) && owned(status);
+                std::filesystem::path top = std::filesystem::path(compiledStem).parent_path().parent_path();
+                for (std::filesystem::path folder = std::filesystem::path(compiled).parent_path(); trusted; folder = folder.parent_path())
+                {
+                        struct stat within;
+                        trusted = lstat(folder.c_str(), &within) == 0 && S_ISDIR(within.st_mode) && owned(within);
+                        if (folder == top || folder == folder.parent_path())
+                        {
+                                break;
+                        }
+                }
+                std::string code;
+                while (trusted && (read = ::read(saved, chunk, sizeof(chunk))) > 0)
+                {
+                        code.append(chunk, (size_t)read);
+                }
+                close(saved);
+                if (!trusted)
+                {
+                        std::string text = compiled + " isn't owned by the server or others can write it, so it isn't loaded: the module is compiled from its .wasm again";
+                        g_host->EngineLog("scripting", SCRIPT_LEVEL_WARNING, text.data(), text.size());
+                }
+                else if (wasmtime_error_t * failed = wasmtime_module_deserialize(WasmEngine(), (const uint8_t *)code.data(), code.size(), &module))
+                {
+                        wasmtime_error_delete(failed);
+                        module = nullptr;
+                }
+                else
                 {
                         return module;
                 }
-                wasmtime_error_delete(failed);
-                module = nullptr;
         }
         if (wasmtime_error_t * failed = wasmtime_module_new(WasmEngine(), (const uint8_t *)bytes.data(), bytes.size(), &module))
         {
