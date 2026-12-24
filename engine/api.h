@@ -458,6 +458,28 @@ namespace engine
                 return [heard, id] { return detail::unlisten(0, false, heard, id); };
         }
 
+        inline Task<std::optional<Args>> waitFor(std::string name, std::optional<uint64_t> timeoutMs = std::nullopt)
+        {
+                auto waiting = std::make_shared<detail::Waiting<std::optional<Args>>>();
+                auto off = std::make_shared<Off>();
+                auto timer = std::make_shared<uint64_t>(0);
+                *off = on(std::move(name), [waiting, off, timer](const Args & args)
+                {
+                        (*off)();
+                        clearTimer(*timer);
+                        detail::settle(waiting, std::optional<Args>(args));
+                });
+                if (timeoutMs)
+                {
+                        *timer = setTimeout(*timeoutMs, [waiting, off]
+                        {
+                                (*off)();
+                                detail::settle(waiting, std::optional<Args>());
+                        });
+                }
+                return detail::await(waiting);
+        }
+
         template<typename F>
         Off once(std::string name, F handler)
         {
@@ -605,6 +627,11 @@ namespace engine
         inline Task<Result> callClientRaw(int player, std::string name, std::string bytes, std::optional<uint64_t> timeoutMs = std::nullopt)
         {
                 return detail::rpcStart("rpc.call", { player, std::move(name), timeoutMs ? Value(*timeoutMs) : Value(), true }, std::move(bytes));
+        }
+
+        inline Task<Result> callRaw(std::string name, std::string bytes, std::optional<uint64_t> timeoutMs = std::nullopt)
+        {
+                return detail::rpcStart("rpc.local", { std::move(name), timeoutMs ? Value(*timeoutMs) : Value(), true }, std::move(bytes));
         }
 
         template<typename... T>

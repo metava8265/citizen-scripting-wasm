@@ -1227,6 +1227,41 @@ namespace engine
                 co_await detail::Awaited<bool>{ waiting };
         }
 
+        template<typename T>
+        Task<std::vector<T>> all(std::vector<Task<T>> tasks)
+        {
+                std::vector<T> answers;
+                answers.reserve(tasks.size());
+                for (Task<T> & task : tasks)
+                {
+                        answers.push_back(co_await task);
+                }
+                co_return answers;
+        }
+
+        inline Task<void> all(std::vector<Task<void>> tasks)
+        {
+                for (Task<void> & task : tasks)
+                {
+                        co_await task;
+                }
+        }
+
+        template<typename T>
+        Task<std::pair<size_t, T>> race(std::vector<Task<T>> tasks)
+        {
+                auto waiting = std::make_shared<detail::Waiting<std::pair<size_t, T>>>();
+                for (size_t i = 0; i < tasks.size(); i++)
+                {
+                        [](size_t index, Task<T> task, std::shared_ptr<detail::Waiting<std::pair<size_t, T>>> first) -> Task<void>
+                        {
+                                T answer = co_await task;
+                                detail::settle(first, std::pair<size_t, T>(index, std::move(answer)));
+                        }(i, std::move(tasks[i]), waiting);
+                }
+                co_return co_await detail::Awaited<std::pair<size_t, T>>{ waiting };
+        }
+
         inline uint64_t setTimeout(uint64_t ms, std::function<void()> run)
         {
                 return detail::schedule(ms, false, std::move(run));

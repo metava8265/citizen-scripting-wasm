@@ -301,7 +301,12 @@ namespace
 
         std::vector<std::string> Cpp(const Toolchain & toolchain)
         {
-                return { toolchain.root + "/bin/clang++", "--target=wasm32-wasip1", "--sysroot=" + toolchain.root + "/share/wasi-sysroot", "-std=c++23", "-O2", "-fwasm-exceptions", "-mllvm", "-wasm-use-legacy-eh=false", "-mexec-model=reactor", "-g", "-fdebug-compilation-dir=.", "-Wl,--export-memory" };
+                return { toolchain.root + "/bin/clang++", "--target=wasm32-wasip1", "--sysroot=" + toolchain.root + "/share/wasi-sysroot", "-std=c++23", "-O2", "-fwasm-exceptions", "-mllvm", "-wasm-use-legacy-eh=false", "-g", "-fdebug-compilation-dir=." };
+        }
+
+        std::vector<std::string> LinkFlags()
+        {
+                return { "-mexec-model=reactor", "-Wl,--export-memory", "-lunwind" };
         }
 
         Sandbox ToolchainSandbox(const Toolchain & toolchain, std::vector<std::string> read, std::vector<std::string> write, const std::string & temporary)
@@ -321,6 +326,10 @@ namespace
                         key += entry.path().filename().string() + '\0' + std::to_string(ModifiedNs(entry.path().string())) + '\0';
                 }
                 for (const std::string & part : Cpp(toolchain))
+                {
+                        key += '\0' + part;
+                }
+                for (const std::string & part : LinkFlags())
                 {
                         key += '\0' + part;
                 }
@@ -350,7 +359,12 @@ namespace
                 return WriteText(path, yaml);
         }
 
-        std::string Pch(const std::string & sdk, const std::string & cache, const Toolchain & toolchain, std::string & log)
+        int Left(std::chrono::steady_clock::time_point deadline)
+        {
+                return (int)std::max<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count(), 1);
+        }
+
+        std::string Pch(const std::string & sdk, const std::string & cache, const Toolchain & toolchain, std::chrono::steady_clock::time_point deadline, std::string & log)
         {
                 static std::unordered_set<std::string> failed;
                 std::string pch = cache + "/engine-" + Stamp(sdk) + ".pch";
@@ -375,7 +389,7 @@ namespace
                 std::string temporary = pch + ".tmp-" + std::to_string(getpid());
                 std::vector<std::string> args = Cpp(toolchain);
                 args.insert(args.end(), { "-Wno-unused-command-line-argument", "-ffile-prefix-map=" + sdk + "/=game/", "-ffile-prefix-map=" + RealPath(sdk) + "/=game/", "-x", "c++-header", "-I" + sdk, sdk + "/core.h", "-o", temporary });
-                ProcessResult result = RunSandboxed(args, ToolchainSandbox(toolchain, { sdk }, { cache }, cache), 300000);
+                ProcessResult result = RunSandboxed(args, ToolchainSandbox(toolchain, { sdk }, { cache }, cache), Left(deadline));
                 std::string reason;
                 if (ProcessFailed(result, reason) || rename(temporary.c_str(), pch.c_str()) != 0)
                 {
@@ -387,11 +401,11 @@ namespace
                 return pch;
         }
 
-        bool ScanDependencies(const std::string & source, const std::string & depFile, const std::string & sdk, const std::string & overlay, const Toolchain & toolchain, const Sandbox & sandbox, std::vector<std::string> & deps, std::string & log)
+        bool ScanDependencies(const std::string & source, const std::string & depFile, const std::string & sdk, const std::string & overlay, const Toolchain & toolchain, const Sandbox & sandbox, std::chrono::steady_clock::time_point deadline, std::vector<std::string> & deps, std::string & log)
         {
                 std::vector<std::string> args = Cpp(toolchain);
                 args.insert(args.end(), { "-ivfsoverlay", overlay, "-I" + sdk, "-MM", "-MF", depFile, source });
-                ProcessResult result = RunSandboxed(args, sandbox, 300000);
+                ProcessResult result = RunSandboxed(args, sandbox, Left(deadline));
                 std::string reason;
                 if (ProcessFailed(result, reason))
                 {
@@ -422,6 +436,7 @@ bool CompileCpp(const std::string & source, const std::string & wasmFile, const 
         {
                 unlink((wasmFile + suffix).c_str());
         }
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
         Toolchain toolchain = FindToolchain();
         if (toolchain.root.empty())
         {
@@ -454,7 +469,7 @@ bool CompileCpp(const std::string & source, const std::string & wasmFile, const 
         for (size_t i = 0; i < sources.size() && ok; i++)
         {
                 std::vector<std::string> deps;
-                ok = ScanDependencies(sources[i], wasmFile + ".d.tmp", sdk, overlay, toolchain, sandbox, deps, log);
+                ok = ScanDependencies(sources[i], wasmFile + ".d.tmp", sdk, overlay, toolchain, sandbox, deadline, deps, log);
                 for (const std::string & dep : deps)
                 {
                         std::string real = RealPath(dep);
@@ -484,7 +499,7 @@ bool CompileCpp(const std::string & source, const std::string & wasmFile, const 
         }
         if (ok)
         {
-                std::string pch = Pch(sdk, cache, toolchain, log);
+                std::string pch = Pch(sdk, cache, toolchain, deadline, log);
                 std::vector<std::string> args = Cpp(toolchain);
                 args.insert(args.end(), { "-ivfsoverlay", overlay, "-I" + sdk, "-ffile-prefix-map=" + root + "/=", "-ffile-prefix-map=" + RealPath(root) + "/=", "-ffile-prefix-map=" + sdk + "/=game/", "-ffile-prefix-map=" + sdkReal + "/=game/" });
                 if (pch.empty())
@@ -496,18 +511,53 @@ bool CompileCpp(const std::string & source, const std::string & wasmFile, const 
                         args.insert(args.end(), { "-include-pch", pch });
                         sandbox.read.push_back(cache);
                 }
-                args.insert(args.end(), sources.begin(), sources.end());
-                args.insert(args.end(), { "-lunwind", "-o", wasmFile });
-                ProcessResult result = RunSandboxed(args, sandbox, 300000);
-                std::string reason;
-                if (ProcessFailed(result, reason))
+                std::vector<ProcessResult> results(sources.size());
+                size_t lanes = std::max<size_t>(std::thread::hardware_concurrency(), 1);
+                for (size_t first = 0; first < sources.size(); first += lanes)
                 {
-                        log += source + " doesn't compile (" + reason + "):\n" + result.output + "\n";
+                        std::vector<std::thread> running;
+                        for (size_t i = first; i < std::min(sources.size(), first + lanes); i++)
+                        {
+                                running.emplace_back([&, i]
+                                {
+                                        std::vector<std::string> one = args;
+                                        one.insert(one.end(), { "-c", sources[i], "-o", std::string(temporary) + "/" + std::to_string(i) + ".o" });
+                                        results[i] = RunSandboxed(one, sandbox, Left(deadline));
+                                });
+                        }
+                        for (std::thread & thread : running)
+                        {
+                                thread.join();
+                        }
+                }
+                std::vector<std::string> link = Cpp(toolchain);
+                for (size_t i = 0; i < sources.size(); i++)
+                {
+                        std::string reason;
+                        if (ProcessFailed(results[i], reason))
+                        {
+                                log += sources[i] + " doesn't compile (" + reason + "):\n" + results[i].output + "\n";
+                                ok = false;
+                        }
+                        else if (!results[i].output.empty())
+                        {
+                                log += results[i].output + "\n";
+                        }
+                        link.push_back(std::string(temporary) + "/" + std::to_string(i) + ".o");
+                }
+                std::vector<std::string> flags = LinkFlags();
+                link.insert(link.end(), flags.begin(), flags.end());
+                link.insert(link.end(), { "-o", wasmFile });
+                ProcessResult linked = ok ? RunSandboxed(link, sandbox, Left(deadline)) : ProcessResult{};
+                std::string reason;
+                if (ok && ProcessFailed(linked, reason))
+                {
+                        log += source + " doesn't link (" + reason + "):\n" + linked.output + "\n";
                         ok = false;
                 }
-                else if (!result.output.empty())
+                else if (ok && !linked.output.empty())
                 {
-                        log += result.output + "\n";
+                        log += linked.output + "\n";
                 }
         }
         if (ok)
@@ -532,7 +582,7 @@ bool ProcessFailed(const ProcessResult & result, std::string & reason)
         }
         else if (result.timedOut)
         {
-                reason = "it took too long";
+                reason = "it ran past the 60 s a resource's C++ gets to compile";
         }
         else if (result.exitCode != 0)
         {
