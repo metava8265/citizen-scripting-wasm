@@ -26,6 +26,7 @@ extern "C"
         __attribute__((import_module("engine"), import_name("reply"))) void __engine_reply(const char * bytes, uint32_t size);
         __attribute__((import_module("engine"), import_name("token"))) void __engine_token(char * buffer);
         __attribute__((import_module("engine"), import_name("budget"))) int32_t __engine_budget();
+        __attribute__((import_module("engine"), import_name("out_of_memory"))) void __engine_out_of_memory();
         __attribute__((import_module("engine"), import_name("now"))) int64_t __engine_now();
         __attribute__((import_module("engine"), import_name("stop"))) void __engine_stop(int32_t restart);
         __attribute__((import_module("engine"), import_name("worker_start"))) int32_t __engine_worker_start(const char * function, uint32_t functionSize, const char * input, uint32_t inputSize);
@@ -1171,6 +1172,11 @@ namespace engine
 
                 inline void start(void (*block)())
                 {
+                        std::set_new_handler([]
+                        {
+                                __engine_out_of_memory();
+                                std::abort();
+                        });
                         State & s = state();
                         s.resource = take(__engine_resource());
                         s.now = (uint64_t)__engine_now();
@@ -1285,8 +1291,8 @@ namespace engine
         extern "C" __attribute__((export_name("__engine_alloc"))) void * __engine_alloc(uint32_t size) { return std::malloc(size); } \
         extern "C" __attribute__((export_name("__engine_free"))) void __engine_free(void * at, uint32_t) { std::free(at); } \
         extern "C" __attribute__((export_name("__engine_start"))) void __engine_start() { engine::detail::start(engine_server); } \
-        extern "C" __attribute__((export_name("__engine_tick"))) void __engine_tick(int64_t now) { engine::detail::tick((uint64_t)now); } \
-        extern "C" __attribute__((export_name("__engine_event"))) void __engine_event(int32_t channel, const char * name, uint32_t nameSize, const char * payload, uint32_t payloadSize, int32_t source, int32_t raw) { engine::detail::deliver(channel, std::string_view(name, nameSize), std::string_view(payload, payloadSize), source, raw != 0); } \
-        extern "C" __attribute__((export_name("__engine_call"))) int32_t __engine_call(const char * name, uint32_t nameSize, const char * payload, uint32_t payloadSize, const char * caller, uint32_t callerSize) { return engine::detail::call(std::string_view(name, nameSize), std::string_view(payload, payloadSize), std::string_view(caller, callerSize)); } \
-        extern "C" __attribute__((export_name("__engine_handlers"))) int32_t __engine_handlers() { return engine::detail::handlers(); } \
+        extern "C" __attribute__((export_name("__engine_tick"))) void __engine_tick(int64_t now) { engine::detail::guarded("The engine's tick", {}, [&] { engine::detail::tick((uint64_t)now); }); } \
+        extern "C" __attribute__((export_name("__engine_event"))) void __engine_event(int32_t channel, const char * name, uint32_t nameSize, const char * payload, uint32_t payloadSize, int32_t source, int32_t raw) { engine::detail::guarded("The delivery of", std::string_view(name, nameSize), [&] { engine::detail::deliver(channel, std::string_view(name, nameSize), std::string_view(payload, payloadSize), source, raw != 0); }); } \
+        extern "C" __attribute__((export_name("__engine_call"))) int32_t __engine_call(const char * name, uint32_t nameSize, const char * payload, uint32_t payloadSize, const char * caller, uint32_t callerSize) { int32_t status = 2; std::string why = engine::detail::guarded("The call of", std::string_view(name, nameSize), [&] { status = engine::detail::call(std::string_view(name, nameSize), std::string_view(payload, payloadSize), std::string_view(caller, callerSize)); }); if (!why.empty()) { __engine_reply(why.data(), (uint32_t)why.size()); } return status; } \
+        extern "C" __attribute__((export_name("__engine_handlers"))) int32_t __engine_handlers() { int32_t count = 0; engine::detail::guarded("Counting handlers", {}, [&] { count = engine::detail::handlers(); }); return count; } \
         static void engine_server()

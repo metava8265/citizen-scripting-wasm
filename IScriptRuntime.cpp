@@ -155,7 +155,7 @@ namespace
                 }
         }
 
-        int32_t FdWrite(wasmtime_caller_t * caller, const wasmtime_val_t * args, std::string & buffer)
+        int32_t FdWrite(wasmtime_caller_t * caller, const wasmtime_val_t * args, std::string & buffer, size_t most, size_t & dropped)
         {
                 if (args[0].of.i32 != 1 && args[0].of.i32 != 2)
                 {
@@ -179,7 +179,9 @@ namespace
                         {
                                 return 21;
                         }
-                        buffer.append((const char *)bytes, length);
+                        size_t room = most > buffer.size() ? most - buffer.size() : 0;
+                        buffer.append((const char *)bytes, std::min<size_t>(length, room));
+                        dropped += length > room ? length - room : 0;
                         total += length;
                 }
                 memcpy(written, &total, 4);
@@ -407,6 +409,12 @@ namespace
                 return nullptr;
         }
 
+        wasm_trap_t * OutOfMemory(void * env, wasmtime_caller_t *, const wasmtime_val_t *, size_t, wasmtime_val_t *, size_t)
+        {
+                ((WasmModule *)env)->outOfMemory = true;
+                return nullptr;
+        }
+
         wasm_trap_t * Budget(void * env, wasmtime_caller_t *, const wasmtime_val_t *, size_t, wasmtime_val_t * results, size_t)
         {
                 WasmScriptRuntime & runtime = Owner(env);
@@ -442,8 +450,13 @@ namespace
         wasm_trap_t * ModuleFdWrite(void * env, wasmtime_caller_t * caller, const wasmtime_val_t * args, size_t, wasmtime_val_t * results, size_t)
         {
                 WasmModule & module = *(WasmModule *)env;
-                results[0] = I32(FdWrite(caller, args, module.stdio));
+                size_t dropped = 0;
+                results[0] = I32(FdWrite(caller, args, module.stdio, module.stdio.size() + 65536, dropped));
                 Lines(module.stdio, false, *module.runtime);
+                if (dropped > 0)
+                {
+                        module.runtime->Trace(SCRIPT_LEVEL_WARNING, module.file + " wrote over 64 KB in one go: " + std::to_string(dropped) + " bytes were left out");
+                }
                 return nullptr;
         }
 
@@ -454,7 +467,9 @@ namespace
                 if (Read(caller, args[1], args[2], 1u << 20, text))
                 {
                         std::lock_guard<std::mutex> guard(worker.lock);
-                        worker.stdio += text + "\n";
+                        size_t room = worker.stdio.size() < 1024 * 1024 ? 1024 * 1024 - worker.stdio.size() : 0;
+                        worker.stdio.append(text.substr(0, room)).append(text.size() < room ? "\n" : "");
+                        worker.dropped += text.size() > room ? text.size() - room : 0;
                 }
                 return nullptr;
         }
@@ -463,7 +478,7 @@ namespace
         {
                 auto & worker = *(WasmScriptRuntime::Worker *)env;
                 std::lock_guard<std::mutex> guard(worker.lock);
-                results[0] = I32(FdWrite(caller, args, worker.stdio));
+                results[0] = I32(FdWrite(caller, args, worker.stdio, 1024 * 1024, worker.dropped));
                 return nullptr;
         }
 
@@ -635,6 +650,10 @@ namespace
                 if (worker)
                 {
                         Lines(worker->stdio, true, runtime);
+                        if (worker->dropped > 0)
+                        {
+                                runtime.Trace(SCRIPT_LEVEL_WARNING, "A worker wrote over 1 MB: " + std::to_string(worker->dropped) + " bytes were left out");
+                        }
                         status = worker->failed ? Failed(runtime, worker->result) : Result(runtime, worker->result);
                 }
                 results[0] = I32(status);
@@ -740,6 +759,7 @@ namespace
                 { "reply", { WASM_I32, WASM_I32 }, {}, Reply },
                 { "token", { WASM_I32 }, {}, Token },
                 { "budget", {}, { WASM_I32 }, Budget },
+                { "out_of_memory", {}, {}, OutOfMemory },
                 { "now", {}, { WASM_I64 }, Now },
                 { "stop", { WASM_I32 }, {}, Stop },
                 { "worker_start", { WASM_I32, WASM_I32, WASM_I32, WASM_I32 }, { WASM_I32 }, WorkerStart },
@@ -871,7 +891,7 @@ bool WasmModule::Call(const wasmtime_func_t & function, const wasmtime_val_t * a
         std::string why = WasmError(failed, trap);
         faulted = true;
         owner.Trace(SCRIPT_LEVEL_ERROR, file + ": " + what + (overran ? " ran for over " + std::to_string(owner.budgetMs) + " ms and was stopped (" : " failed (") + why + "); the module starts again on the next tick");
-        if ((int64_t)wasmtime_memory_data_size(wasmtime_store_context(store), &memory) + 65536 > limit)
+        if (std::exchange(outOfMemory, false))
         {
                 owner.Condemn("used all of their " + std::to_string(owner.memoryMost / (1024 * 1024)) + " MB of memory");
         }
@@ -1282,6 +1302,10 @@ size_t WasmScriptRuntime::GetMemoryUsage() const
         for (const auto & module : modules)
         {
                 total += module->gone || !module->store ? 0 : wasmtime_memory_data_size(wasmtime_store_context(module->store), &module->memory);
+        }
+        for (const auto & [id, worker] : workers)
+        {
+                total += (size_t)worker->limit;
         }
         return total;
 }

@@ -558,6 +558,7 @@ struct WasmModule
         uint32_t scratch = 0;
         int64_t limit = 0;
         int depth = 0;
+        bool outOfMemory = false;
         bool faulted = false;
         bool gone = false;
 
@@ -583,6 +584,7 @@ public:
         {
                 int64_t limit = 0;
                 int64_t deadline = 0;
+                size_t dropped = 0;
                 bool failed = false;
                 std::string result;
                 std::string stdio;
