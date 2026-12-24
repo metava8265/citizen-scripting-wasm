@@ -1080,6 +1080,10 @@ bool WasmScriptRuntime::Finish()
         bool all = true;
         for (const std::string & file : files)
         {
+                if (file.ends_with(".h") || file.ends_with(".hpp"))
+                {
+                        continue;
+                }
                 std::string stem = std::filesystem::path(file).replace_extension().string();
                 std::string path = root + "/" + file;
                 std::string wasmFile = path;
@@ -1289,7 +1293,7 @@ bool WasmScriptRuntime::Listens(ScriptChannel channel, std::string_view event, b
 
 namespace
 {
-        const char * const EXTENSIONS[] = { ".cpp", ".wasm" };
+        const char * const EXTENSIONS[] = { ".cpp", ".wasm", ".h", ".hpp" };
 
         const IScriptRuntime RUNTIME = {
                 "WebAssembly",
