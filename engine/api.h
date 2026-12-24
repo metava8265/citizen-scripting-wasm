@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime.h"
+#include <ctime>
 #include <unistd.h>
 
 namespace engine

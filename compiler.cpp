@@ -267,98 +267,63 @@ namespace
                 return result;
         }
 
-        struct Zig
+        struct Toolchain
         {
-                std::string exe;
-                std::string lib;
+                std::string root;
                 std::string version;
         };
 
-        Zig FindZig()
+        Toolchain FindToolchain()
         {
-                static Zig zig;
+                static Toolchain found;
                 static std::chrono::steady_clock::time_point retry{};
                 auto now = std::chrono::steady_clock::now();
-                if (!zig.exe.empty() || now < retry)
+                if (!found.root.empty() || now < retry)
                 {
-                        return zig;
+                        return found;
                 }
                 retry = now + std::chrono::seconds(30);
-                ProcessResult env = SpawnProgram({ "zig", "env" }, 65536, 10000, {});
-                ProcessResult version = SpawnProgram({ "zig", "version" }, 4096, 10000, {});
-                std::string reason;
-                if (ProcessFailed(env, reason) || ProcessFailed(version, reason))
-                {
-                        return zig;
-                }
-                auto field = [&](const char * key)
-                {
-                        size_t found = env.output.find(key);
-                        size_t separator = found == std::string::npos ? std::string::npos : env.output.find_first_of(":=", found);
-                        size_t open = separator == std::string::npos ? std::string::npos : env.output.find('"', separator);
-                        size_t close = open == std::string::npos ? std::string::npos : env.output.find('"', open + 1);
-                        return close == std::string::npos ? std::string() : env.output.substr(open + 1, close - open - 1);
-                };
-                std::string exe = RealPath(field("zig_exe"));
-                std::string lib = field("lib_dir");
-                if (!exe.empty() && !lib.empty())
-                {
-                        zig = { exe, lib, version.output };
-                }
-                return zig;
-        }
-
-        std::vector<std::string> ZigCpp(const Zig & zig)
-        {
-                return { zig.exe, "c++", "-target", "wasm32-wasi", "-std=c++23", "-O2", "-fno-exceptions", "-mexec-model=reactor", "-g", "-fdebug-compilation-dir=.", "-Wl,--export-memory" };
-        }
-
-        std::string ZigCache()
-        {
-                if (const char * own = getenv("ZIG_GLOBAL_CACHE_DIR"); own && *own)
-                {
-                        return own;
-                }
-                if (const char * xdg = getenv("XDG_CACHE_HOME"); xdg && *xdg)
-                {
-                        return std::string(xdg) + "/zig";
-                }
+                const char * own = getenv("WASI_SDK_PATH");
                 const char * home = getenv("HOME");
-                return home && *home ? std::string(home) + "/.cache/zig" : std::string();
+                for (const std::string & candidate : { std::string(own && *own ? own : ""), home && *home ? std::string(home) + "/wasi-sdk" : std::string(), std::string("/opt/wasi-sdk") })
+                {
+                        std::string root = candidate.empty() ? std::string() : RealPath(candidate);
+                        std::string version;
+                        if (!root.empty() && access((root + "/bin/clang++").c_str(), X_OK) == 0 && ReadText(root + "/VERSION", version))
+                        {
+                                found = { root, version };
+                                break;
+                        }
+                }
+                return found;
         }
 
-        Sandbox ZigSandbox(const Zig & zig, std::vector<std::string> read, std::vector<std::string> write, const std::string & temporary)
+        std::vector<std::string> Cpp(const Toolchain & toolchain)
         {
-                std::string cache = ZigCache();
-                std::error_code error;
-                if (!cache.empty())
-                {
-                        std::filesystem::create_directories(cache, error);
-                }
-                read.insert(read.end(), { zig.lib, RealPath(zig.lib), std::filesystem::path(zig.exe).parent_path().string() });
-                write.insert(write.end(), { temporary, cache });
-                std::vector<std::string> env{ "TMPDIR=" + temporary };
-                if (!cache.empty())
-                {
-                        env.insert(env.end(), { "ZIG_GLOBAL_CACHE_DIR=" + cache, "ZIG_LOCAL_CACHE_DIR=" + cache });
-                }
-                return { std::move(read), std::move(write), std::move(env) };
+                return { toolchain.root + "/bin/clang++", "--target=wasm32-wasip1", "--sysroot=" + toolchain.root + "/share/wasi-sysroot", "-std=c++23", "-O2", "-fwasm-exceptions", "-mllvm", "-wasm-use-legacy-eh=false", "-mexec-model=reactor", "-g", "-fdebug-compilation-dir=.", "-Wl,--export-memory" };
+        }
+
+        Sandbox ToolchainSandbox(const Toolchain & toolchain, std::vector<std::string> read, std::vector<std::string> write, const std::string & temporary)
+        {
+                read.push_back(toolchain.root);
+                write.push_back(temporary);
+                return { std::move(read), std::move(write), { "TMPDIR=" + temporary } };
         }
 
         std::string Stamp(const std::string & sdk)
         {
-                Zig zig = FindZig();
+                Toolchain toolchain = FindToolchain();
                 std::string key;
                 std::error_code error;
                 for (const auto & entry : std::filesystem::directory_iterator(sdk, error))
                 {
                         key += entry.path().filename().string() + '\0' + std::to_string(ModifiedNs(entry.path().string())) + '\0';
                 }
-                for (const std::string & part : ZigCpp(zig))
+                for (const std::string & part : Cpp(toolchain))
                 {
                         key += '\0' + part;
                 }
-                return Fnv(key + '\0' + zig.version);
+                return Fnv(key + '\0' + toolchain.version);
         }
 
         bool Overlay(const std::string & path, std::initializer_list<std::string> folders)
@@ -384,7 +349,7 @@ namespace
                 return WriteText(path, yaml);
         }
 
-        std::string Pch(const std::string & sdk, const std::string & cache, const Zig & zig, std::string & log)
+        std::string Pch(const std::string & sdk, const std::string & cache, const Toolchain & toolchain, std::string & log)
         {
                 static std::unordered_set<std::string> failed;
                 std::string pch = cache + "/engine-" + Stamp(sdk) + ".pch";
@@ -399,9 +364,9 @@ namespace
                 std::error_code error;
                 std::filesystem::create_directories(cache, error);
                 std::string temporary = pch + ".tmp-" + std::to_string(getpid());
-                std::vector<std::string> args = ZigCpp(zig);
+                std::vector<std::string> args = Cpp(toolchain);
                 args.insert(args.end(), { "-Wno-unused-command-line-argument", "-ffile-prefix-map=" + sdk + "/=game/", "-ffile-prefix-map=" + RealPath(sdk) + "/=game/", "-x", "c++-header", "-I" + sdk, sdk + "/core.h", "-o", temporary });
-                ProcessResult result = RunSandboxed(args, ZigSandbox(zig, { sdk }, { cache }, cache), 300000);
+                ProcessResult result = RunSandboxed(args, ToolchainSandbox(toolchain, { sdk }, { cache }, cache), 300000);
                 std::string reason;
                 if (ProcessFailed(result, reason) || rename(temporary.c_str(), pch.c_str()) != 0)
                 {
@@ -413,9 +378,9 @@ namespace
                 return pch;
         }
 
-        bool ScanDependencies(const std::string & source, const std::string & depFile, const std::string & sdk, const std::string & overlay, const Zig & zig, const Sandbox & sandbox, std::vector<std::string> & deps, std::string & log)
+        bool ScanDependencies(const std::string & source, const std::string & depFile, const std::string & sdk, const std::string & overlay, const Toolchain & toolchain, const Sandbox & sandbox, std::vector<std::string> & deps, std::string & log)
         {
-                std::vector<std::string> args = ZigCpp(zig);
+                std::vector<std::string> args = Cpp(toolchain);
                 args.insert(args.end(), { "-ivfsoverlay", overlay, "-I" + sdk, "-MM", "-MF", depFile, source });
                 ProcessResult result = RunSandboxed(args, sandbox, 300000);
                 std::string reason;
@@ -442,10 +407,10 @@ bool CompileCpp(const std::string & source, const std::string & wasmFile, const 
         {
                 unlink((wasmFile + suffix).c_str());
         }
-        Zig zig = FindZig();
-        if (zig.exe.empty())
+        Toolchain toolchain = FindToolchain();
+        if (toolchain.root.empty())
         {
-                log += "zig isn't installed or isn't on PATH: C++ files need it to compile\n";
+                log += "wasi-sdk wasn't found (WASI_SDK_PATH, ~/wasi-sdk or /opt/wasi-sdk): C++ files need it to compile\n";
                 return false;
         }
         std::string folder = std::filesystem::path(wasmFile).parent_path().string();
@@ -454,7 +419,7 @@ bool CompileCpp(const std::string & source, const std::string & wasmFile, const 
         std::filesystem::create_directories(folder, error);
         std::string sdkReal = RealPath(sdk);
         std::string overlay = wasmFile + ".vfs.yaml";
-        if (!Overlay(overlay, { root, sdk, sdkReal, cache, zig.lib, RealPath(zig.lib) }))
+        if (!Overlay(overlay, { root, sdk, sdkReal, cache, toolchain.root }))
         {
                 log += "The compiler's file overlay couldn't be written\n";
                 return false;
@@ -467,14 +432,14 @@ bool CompileCpp(const std::string & source, const std::string & wasmFile, const 
                 log += std::string("A temporary folder couldn't be made: ") + strerror(errno) + "\n";
                 return false;
         }
-        Sandbox sandbox = ZigSandbox(zig, { root, sdk }, { folder }, temporary);
+        Sandbox sandbox = ToolchainSandbox(toolchain, { root, sdk }, { folder }, temporary);
         std::vector<std::string> sources{ source }, all;
         std::unordered_set<std::string> seenSources{ source }, seenDeps;
         bool ok = true;
         for (size_t i = 0; i < sources.size() && ok; i++)
         {
                 std::vector<std::string> deps;
-                ok = ScanDependencies(sources[i], wasmFile + ".d.tmp", sdk, overlay, zig, sandbox, deps, log);
+                ok = ScanDependencies(sources[i], wasmFile + ".d.tmp", sdk, overlay, toolchain, sandbox, deps, log);
                 for (const std::string & dep : deps)
                 {
                         std::string real = RealPath(dep);
@@ -504,8 +469,8 @@ bool CompileCpp(const std::string & source, const std::string & wasmFile, const 
         }
         if (ok)
         {
-                std::string pch = Pch(sdk, cache, zig, log);
-                std::vector<std::string> args = ZigCpp(zig);
+                std::string pch = Pch(sdk, cache, toolchain, log);
+                std::vector<std::string> args = Cpp(toolchain);
                 args.insert(args.end(), { "-ivfsoverlay", overlay, "-I" + sdk, "-ffile-prefix-map=" + root + "/=", "-ffile-prefix-map=" + RealPath(root) + "/=", "-ffile-prefix-map=" + sdk + "/=game/", "-ffile-prefix-map=" + sdkReal + "/=game/" });
                 if (pch.empty())
                 {
@@ -517,7 +482,7 @@ bool CompileCpp(const std::string & source, const std::string & wasmFile, const 
                         sandbox.read.push_back(cache);
                 }
                 args.insert(args.end(), sources.begin(), sources.end());
-                args.insert(args.end(), { "-o", wasmFile });
+                args.insert(args.end(), { "-lunwind", "-o", wasmFile });
                 ProcessResult result = RunSandboxed(args, sandbox, 300000);
                 std::string reason;
                 if (ProcessFailed(result, reason))

@@ -3,6 +3,8 @@
 #include "value.h"
 #include <coroutine>
 #include <cstdlib>
+#include <exception>
+#include <new>
 #include <tuple>
 
 extern "C"
@@ -79,11 +81,15 @@ namespace engine
 
         namespace detail
         {
+                inline void report(std::exception_ptr error);
+
                 struct PromiseBase
                 {
                         std::coroutine_handle<> continuation;
+                        std::exception_ptr error;
                         bool detached = false;
                         bool done = false;
+                        bool observed = false;
                 };
 
                 template<typename T>
@@ -141,6 +147,10 @@ namespace engine
                                                 }
                                                 if (promise.detached)
                                                 {
+                                                        if (promise.error)
+                                                        {
+                                                                detail::report(promise.error);
+                                                        }
                                                         handle.destroy();
                                                 }
                                                 return std::noop_coroutine();
@@ -155,7 +165,7 @@ namespace engine
 
                         void unhandled_exception()
                         {
-                                std::abort();
+                                this->error = std::current_exception();
                         }
                 };
 
@@ -204,6 +214,11 @@ namespace engine
 
                 T await_resume()
                 {
+                        if (handle.promise().error)
+                        {
+                                handle.promise().observed = true;
+                                std::rethrow_exception(handle.promise().error);
+                        }
                         if constexpr (!std::is_void_v<T>)
                         {
                                 return std::move(*handle.promise().value);
@@ -221,6 +236,10 @@ namespace engine
                         }
                         if (handle.promise().done)
                         {
+                                if (handle.promise().error && !handle.promise().observed)
+                                {
+                                        detail::report(handle.promise().error);
+                                }
                                 handle.destroy();
                         }
                         else
@@ -415,6 +434,47 @@ namespace engine
                         __engine_log(level, text.data(), (uint32_t)text.size());
                 }
 
+                inline std::string thrown()
+                {
+                        try
+                        {
+                                throw;
+                        }
+                        catch (const std::bad_alloc &)
+                        {
+                                std::abort();
+                        }
+                        catch (const std::exception & error)
+                        {
+                                return error.what();
+                        }
+                        catch (...)
+                        {
+                                return "something that isn't a std::exception";
+                        }
+                }
+
+                template<typename F>
+                std::string guarded(std::string_view what, std::string_view name, F && run)
+                {
+                        try
+                        {
+                                run();
+                                return {};
+                        }
+                        catch (...)
+                        {
+                                std::string why = thrown();
+                                write(2, std::string(what) + (name.empty() ? "" : " " + std::string(name)) + " threw: " + why);
+                                return why;
+                        }
+                }
+
+                inline void report(std::exception_ptr error)
+                {
+                        guarded("A task", {}, [&] { std::rethrow_exception(error); });
+                }
+
                 inline std::optional<Value> service(std::string_view name, const Args & args)
                 {
                         std::string payload = msgpack::packArgs(args);
@@ -594,17 +654,34 @@ namespace engine
                 }
 
                 template<typename T>
-                Task<void> answerLater(std::shared_ptr<Task<T>> task, Value resolve)
+                Task<void> answerLater(std::shared_ptr<Task<T>> task, Value resolve, Value reject)
                 {
-                        if constexpr (std::is_void_v<T>)
+                        std::optional<Value> answer;
+                        std::string why;
+                        try
                         {
-                                co_await *task;
-                                resolve.call({});
+                                if constexpr (std::is_void_v<T>)
+                                {
+                                        co_await *task;
+                                        answer = Value();
+                                }
+                                else
+                                {
+                                        answer = Value(co_await *task);
+                                }
+                        }
+                        catch (...)
+                        {
+                                why = thrown();
+                        }
+                        if (answer)
+                        {
+                                resolve.call(std::is_void_v<T> ? Args{} : Args{ std::move(*answer) });
                         }
                         else
                         {
-                                T answer = co_await *task;
-                                resolve.call({ Value(std::move(answer)) });
+                                write(2, "An export threw: " + why);
+                                reject.call({ Value(why) });
                         }
                 }
 
@@ -628,7 +705,7 @@ namespace engine
                                 }
                                 Function settle{ std::make_shared<Callable>([task](const Args & args) -> Value
                                 {
-                                        answerLater(task, args.size() > 0 ? args[0] : Value());
+                                        answerLater(task, args.size() > 0 ? args[0] : Value(), args.size() > 1 ? args[1] : Value());
                                         return Value();
                                 }) };
                                 Value promise = Value::map();
@@ -692,8 +769,18 @@ namespace engine
 
                 inline Task<void> rpcAnswer(int64_t id, std::string name, bool raw, Task<Value> task)
                 {
-                        Value result = co_await task;
-                        std::optional<Value> sent = service("rpc.reply", { id, true, Value::bytes(raw ? result.asText() : msgpack::packArgs({ result })) });
+                        std::optional<Value> result;
+                        std::string why;
+                        try
+                        {
+                                result = co_await task;
+                        }
+                        catch (...)
+                        {
+                                why = thrown();
+                                write(2, "The rpc " + name + " threw: " + why);
+                        }
+                        std::optional<Value> sent = result ? service("rpc.reply", { id, true, Value::bytes(raw ? result->asText() : msgpack::packArgs({ *result })) }) : service("rpc.reply", { id, false, why });
                         if (!sent || !sent->asBool(true))
                         {
                                 write(2, "rpc '" + name + "' couldn't answer");
@@ -735,7 +822,7 @@ namespace engine
                                 if (which >= 1 && which <= 2 && limited != s.limited[which - 1].end() && message.size() > 3)
                                 {
                                         __engine_budget();
-                                        limited->second((int)message[3].asInt());
+                                        guarded("The rate limit callback of", message[2].asText(), [&] { limited->second((int)message[3].asInt()); });
                                 }
                                 return;
                         }
@@ -751,7 +838,16 @@ namespace engine
                         }
                         Args args(message.begin() + 5, message.end());
                         __engine_budget();
-                        rpcAnswer(message[1].asInt(), message[2].text, raw, handler->second.run(source, args));
+                        Task<Value> task;
+                        std::string why = guarded("The rpc", message[2].text, [&] { task = handler->second.run(source, args); });
+                        if (why.empty())
+                        {
+                                rpcAnswer(message[1].asInt(), message[2].text, raw, std::move(task));
+                        }
+                        else
+                        {
+                                service("rpc.reply", { message[1].asInt(), false, why });
+                        }
                 }
 
                 inline Task<Result> rpcStart(std::string_view service, Args head, std::string payload)
@@ -893,19 +989,19 @@ namespace engine
                                 bool now = __engine_budget() != 0;
                                 if (raw && now)
                                 {
-                                        listener.raw(source, payload);
+                                        guarded("A handler of", name, [&] { listener.raw(source, payload); });
                                 }
                                 else if (raw)
                                 {
-                                        schedule(0, false, [listener, source, bytes = std::string(payload)] { listener.raw(source, bytes); });
+                                        schedule(0, false, [listener, source, bytes = std::string(payload), event = std::string(name)] { guarded("A handler of", event, [&] { listener.raw(source, bytes); }); });
                                 }
                                 else if (now)
                                 {
-                                        listener.handler(source, args);
+                                        guarded("A handler of", name, [&] { listener.handler(source, args); });
                                 }
                                 else
                                 {
-                                        schedule(0, false, [listener, source, args] { listener.handler(source, args); });
+                                        schedule(0, false, [listener, source, args, event = std::string(name)] { guarded("A handler of", event, [&] { listener.handler(source, args); }); });
                                 }
                         }
                         s.cancelled = outer;
@@ -917,6 +1013,7 @@ namespace engine
                         std::string outer = std::exchange(s.caller, std::string(caller));
                         int32_t status = 0;
                         Value result = true;
+                        std::string why;
                         if (name.starts_with("$"))
                         {
                                 size_t colon = name.find(':');
@@ -925,8 +1022,8 @@ namespace engine
                                 if (found != s.refs.end() && verb == "ref")
                                 {
                                         std::shared_ptr<Callable> function = found->second.function;
-                                        result = (*function)(msgpack::unpackArgs(payload));
-                                        status = 1;
+                                        why = guarded("The function reference", name, [&] { result = (*function)(msgpack::unpackArgs(payload)); });
+                                        status = why.empty() ? 1 : 2;
                                 }
                                 else if (found != s.refs.end() && verb == "dup")
                                 {
@@ -946,13 +1043,17 @@ namespace engine
                         else if (auto found = s.exports.find(std::string(name)); found != s.exports.end())
                         {
                                 std::shared_ptr<Callable> function = found->second;
-                                result = (*function)(msgpack::unpackArgs(payload));
-                                status = 1;
+                                why = guarded("The export", name, [&] { result = (*function)(msgpack::unpackArgs(payload)); });
+                                status = why.empty() ? 1 : 2;
                         }
                         if (status == 1)
                         {
                                 std::string bytes = msgpack::packArgs({ result });
                                 __engine_reply(bytes.data(), (uint32_t)bytes.size());
+                        }
+                        else if (status == 2)
+                        {
+                                __engine_reply(why.data(), (uint32_t)why.size());
                         }
                         s.caller = std::move(outer);
                         return status;
@@ -1058,12 +1159,12 @@ namespace engine
                                 {
                                         s.timers.erase(timer);
                                 }
-                                run();
+                                guarded("A timer", {}, run);
                         }
                         auto ticks = s.ticks;
                         for (auto & [id, run] : ticks)
                         {
-                                run(delta);
+                                guarded("An onTick handler", {}, [&] { run(delta); });
                         }
                         poll();
                 }
@@ -1073,7 +1174,7 @@ namespace engine
                         State & s = state();
                         s.resource = take(__engine_resource());
                         s.now = (uint64_t)__engine_now();
-                        block();
+                        guarded("The Server block", {}, block);
                 }
 
                 inline int32_t handlers()

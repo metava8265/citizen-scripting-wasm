@@ -763,6 +763,7 @@ wasm_engine_t * WasmEngine()
                 setenv("WASMTIME_BACKTRACE_DETAILS", "1", 1);
                 wasm_config_t * config = wasm_config_new();
                 wasmtime_config_epoch_interruption_set(config, true);
+                wasmtime_config_wasm_exceptions_set(config, true);
                 if (wasmtime_error_t * failed = wasmtime_config_cache_config_load(config, nullptr))
                 {
                         wasmtime_error_delete(failed);
