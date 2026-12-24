@@ -560,7 +560,7 @@ struct WasmModule
 
         uint32_t Copy(std::string_view bytes);
         void Free(uint32_t at, size_t size);
-        bool Call(const wasmtime_func_t & function, const wasmtime_val_t * args, size_t count, wasmtime_val_t * results, size_t resultCount, const char * what, int ms);
+        bool Call(const wasmtime_func_t & function, const wasmtime_val_t * args, size_t count, wasmtime_val_t * results, size_t resultCount, const char * what, bool start);
 };
 
 class WasmScriptRuntime
@@ -598,6 +598,7 @@ public:
         size_t GetMemoryUsage() const;
         int Handlers();
         bool Listens(ScriptChannel channel, std::string_view name, bool raw) const;
+        bool Revive();
 
         ScriptResource * resource = nullptr;
         ScriptResourceInfo info{};
@@ -606,6 +607,12 @@ public:
         std::string sdk;
         std::string cache;
         int64_t memoryMost = 0;
+        int64_t deadline = INT64_MAX;
+        int budgetMs = 0;
+        int calls = 0;
+        bool overran = false;
+        bool condemned = false;
+        ScriptStrikes budgetStrikes{};
         std::string result;
         std::string error;
         std::string reply;
@@ -617,6 +624,7 @@ public:
         int32_t nextProcess = 1;
 
         void Trace(ScriptLevel level, const std::string & text) const;
+        void Condemn(const std::string & why);
         void Listen(WasmModule & module, int channel, bool raw, std::string name, bool on);
 
 private:

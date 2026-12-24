@@ -28,6 +28,6 @@ project "citizen-scripting-wasm"
                 optimize "On"
         filter {}
         postbuildcommands {
-                '{RMDIR} "%{cfg.buildtarget.directory}/engine"',
-                '{COPYDIR} "%{wks.location}/../engine" "%{cfg.buildtarget.directory}/engine"',
+                '{RMDIR} "%{cfg.buildtarget.directory}/game"',
+                '{COPYDIR} "%{wks.location}/../engine" "%{cfg.buildtarget.directory}/game"',
         }

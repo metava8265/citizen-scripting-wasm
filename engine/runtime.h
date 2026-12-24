@@ -23,6 +23,7 @@ extern "C"
         __attribute__((import_module("engine"), import_name("error"))) int32_t __engine_error(char * buffer, uint32_t most);
         __attribute__((import_module("engine"), import_name("reply"))) void __engine_reply(const char * bytes, uint32_t size);
         __attribute__((import_module("engine"), import_name("token"))) void __engine_token(char * buffer);
+        __attribute__((import_module("engine"), import_name("budget"))) int32_t __engine_budget();
         __attribute__((import_module("engine"), import_name("now"))) int64_t __engine_now();
         __attribute__((import_module("engine"), import_name("stop"))) void __engine_stop(int32_t restart);
         __attribute__((import_module("engine"), import_name("worker_start"))) int32_t __engine_worker_start(const char * function, uint32_t functionSize, const char * input, uint32_t inputSize);
@@ -716,6 +717,7 @@ namespace engine
                                 }
                                 auto waiting = found->second;
                                 s.calls.erase(found);
+                                __engine_budget();
                                 if (message[2].asBool())
                                 {
                                         settle(waiting, Result{ true, message.size() > 4 ? message[4] : Value() });
@@ -732,6 +734,7 @@ namespace engine
                                 auto limited = which == 1 || which == 2 ? s.limited[which - 1].find(message[2].asText()) : s.limited[0].end();
                                 if (which >= 1 && which <= 2 && limited != s.limited[which - 1].end() && message.size() > 3)
                                 {
+                                        __engine_budget();
                                         limited->second((int)message[3].asInt());
                                 }
                                 return;
@@ -747,6 +750,7 @@ namespace engine
                                 return;
                         }
                         Args args(message.begin() + 5, message.end());
+                        __engine_budget();
                         rpcAnswer(message[1].asInt(), message[2].text, raw, handler->second.run(source, args));
                 }
 
@@ -801,6 +805,7 @@ namespace engine
                                 }
                                 auto waiting = found->second;
                                 s.jobs.erase(found);
+                                __engine_budget();
                                 settle(waiting, entry[1].isText() ? Result{ false, Value(), "error", entry[1].text } : Result{ true, entry[2][0] });
                         }
                 }
@@ -838,8 +843,19 @@ namespace engine
                                 {
                                         response.error = answer["error"].text;
                                 }
+                                __engine_budget();
                                 settle(waiting, std::move(response));
                         }
+                }
+
+                inline uint64_t schedule(uint64_t ms, bool repeats, std::function<void()> run)
+                {
+                        State & s = state();
+                        uint64_t id = nextId();
+                        uint64_t at = s.now + ms;
+                        s.timers[id] = Timer{ at, ms, repeats, s.turn, std::move(run) };
+                        s.due.emplace(at, id);
+                        return id;
                 }
 
                 inline void deliver(int channel, std::string_view name, std::string_view payload, int source, bool raw)
@@ -874,13 +890,22 @@ namespace engine
                                 {
                                         break;
                                 }
-                                if (raw)
+                                bool now = __engine_budget() != 0;
+                                if (raw && now)
                                 {
                                         listener.raw(source, payload);
                                 }
-                                else
+                                else if (raw)
+                                {
+                                        schedule(0, false, [listener, source, bytes = std::string(payload)] { listener.raw(source, bytes); });
+                                }
+                                else if (now)
                                 {
                                         listener.handler(source, args);
+                                }
+                                else
+                                {
+                                        schedule(0, false, [listener, source, args] { listener.handler(source, args); });
                                 }
                         }
                         s.cancelled = outer;
@@ -1041,16 +1066,6 @@ namespace engine
                                 run(delta);
                         }
                         poll();
-                }
-
-                inline uint64_t schedule(uint64_t ms, bool repeats, std::function<void()> run)
-                {
-                        State & s = state();
-                        uint64_t id = nextId();
-                        uint64_t at = s.now + ms;
-                        s.timers[id] = Timer{ at, ms, repeats, s.turn, std::move(run) };
-                        s.due.emplace(at, id);
-                        return id;
                 }
 
                 inline void start(void (*block)())

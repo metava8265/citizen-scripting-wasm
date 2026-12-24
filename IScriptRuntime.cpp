@@ -4,11 +4,17 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <utility>
 
 const IScriptHost * g_host = nullptr;
 
 namespace
 {
+        int64_t Clock()
+        {
+                return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        }
+
         wasmtime_val_t I32(int32_t value)
         {
                 wasmtime_val_t out{};
@@ -28,11 +34,6 @@ namespace
         uint32_t U32(const wasmtime_val_t & value)
         {
                 return (uint32_t)value.of.i32;
-        }
-
-        uint64_t Deadline(int ms)
-        {
-                return (uint64_t)std::max(ms, 10) / 10 + 1;
         }
 
         wasm_functype_t * FunctionType(std::initializer_list<wasm_valkind_t> params, std::initializer_list<wasm_valkind_t> results)
@@ -279,7 +280,14 @@ namespace
                         return Trap("engine.invoke was given a resource, name or payload it can't take");
                 }
                 uint32_t count = 0;
-                if (!g_host->FunctionReference(resource.data(), resource.size(), name.data(), name.size(), payload.data(), payload.size(), &count, Collect, &answer))
+                bool done = g_host->FunctionReference(resource.data(), resource.size(), name.data(), name.size(), payload.data(), payload.size(), &count, Collect, &answer);
+                WasmScriptRuntime & runtime = Owner(env);
+                int64_t nested = g_host->ExportNestedNs();
+                if (nested > 0 && runtime.deadline != INT64_MAX)
+                {
+                        runtime.deadline += nested;
+                }
+                if (!done)
                 {
                         results[0] = I32(Failed(Owner(env), answer.empty() ? resource + " has no " + name : answer));
                         return nullptr;
@@ -390,6 +398,18 @@ namespace
                 return nullptr;
         }
 
+        wasm_trap_t * Budget(void * env, wasmtime_caller_t *, const wasmtime_val_t *, size_t, wasmtime_val_t * results, size_t)
+        {
+                WasmScriptRuntime & runtime = Owner(env);
+                int64_t left = g_host->ResourceQuotaLeft(runtime.resource);
+                if (runtime.calls == 1 && left != INT64_MAX)
+                {
+                        runtime.deadline = Clock() + (int64_t)runtime.budgetMs * 1000000;
+                }
+                results[0] = I32(left > 0 ? 1 : 0);
+                return nullptr;
+        }
+
         wasm_trap_t * Now(void *, wasmtime_caller_t *, const wasmtime_val_t *, size_t, wasmtime_val_t * results, size_t)
         {
                 results[0] = I64((int64_t)g_host->Now());
@@ -435,6 +455,19 @@ namespace
                 auto & worker = *(WasmScriptRuntime::Worker *)env;
                 std::lock_guard<std::mutex> guard(worker.lock);
                 results[0] = I32(FdWrite(caller, args, worker.stdio));
+                return nullptr;
+        }
+
+        wasmtime_error_t * ModuleEpoch(wasmtime_context_t *, void * env, uint64_t * delta, wasmtime_update_deadline_kind_t * kind)
+        {
+                WasmScriptRuntime & runtime = Owner(env);
+                if (runtime.condemned || Clock() >= runtime.deadline)
+                {
+                        runtime.overran = !runtime.condemned;
+                        return wasmtime_error_new(runtime.condemned ? "the resource is stopping" : "the script ran over its budget");
+                }
+                *delta = 1;
+                *kind = WASMTIME_UPDATE_DEADLINE_CONTINUE;
                 return nullptr;
         }
 
@@ -684,6 +717,7 @@ namespace
                 { "error", { WASM_I32, WASM_I32 }, { WASM_I32 }, Error },
                 { "reply", { WASM_I32, WASM_I32 }, {}, Reply },
                 { "token", { WASM_I32 }, {}, Token },
+                { "budget", {}, { WASM_I32 }, Budget },
                 { "now", {}, { WASM_I64 }, Now },
                 { "stop", { WASM_I32 }, {}, Stop },
                 { "worker_start", { WASM_I32, WASM_I32, WASM_I32, WASM_I32 }, { WASM_I32 }, WorkerStart },
@@ -704,6 +738,9 @@ std::string WasmError(wasmtime_error_t * error, wasm_trap_t * trap)
         else if (trap)
         {
                 wasm_trap_message(trap, &message);
+        }
+        if (trap)
+        {
                 wasm_trap_delete(trap);
         }
         std::string out(message.data ? message.data : "", message.size);
@@ -742,7 +779,7 @@ wasm_engine_t * WasmEngine()
 uint32_t WasmModule::Copy(std::string_view bytes)
 {
         wasmtime_val_t args[1] = { I32((int32_t)std::max<size_t>(bytes.size(), 1)) }, results[1] = {};
-        if (!Call(alloc, args, 1, results, 1, "__engine_alloc", runtime->info.callMs))
+        if (!Call(alloc, args, 1, results, 1, "__engine_alloc", false))
         {
                 return 0;
         }
@@ -762,38 +799,53 @@ void WasmModule::Free(uint32_t at, size_t size)
         if (at)
         {
                 wasmtime_val_t args[2] = { I32((int32_t)at), I32((int32_t)std::max<size_t>(size, 1)) };
-                Call(release, args, 2, nullptr, 0, "__engine_free", runtime->info.callMs);
+                Call(release, args, 2, nullptr, 0, "__engine_free", false);
         }
 }
 
-bool WasmModule::Call(const wasmtime_func_t & function, const wasmtime_val_t * args, size_t count, wasmtime_val_t * results, size_t resultCount, const char * what, int ms)
+bool WasmModule::Call(const wasmtime_func_t & function, const wasmtime_val_t * args, size_t count, wasmtime_val_t * results, size_t resultCount, const char * what, bool start)
 {
-        if (faulted || gone)
+        WasmScriptRuntime & owner = *runtime;
+        if (faulted || gone || owner.condemned)
         {
                 return false;
         }
-        wasmtime_context_t * context = wasmtime_store_context(store);
-        if (depth == 0)
+        bool outer = owner.calls == 0;
+        if (outer)
         {
-                wasmtime_context_set_epoch_deadline(context, Deadline(ms));
+                owner.budgetMs = start || g_host->ResourceQuotaLeft(owner.resource) == INT64_MAX ? owner.info.startMs : owner.info.callMs;
+                owner.deadline = Clock() + (int64_t)owner.budgetMs * 1000000;
         }
+        owner.calls++;
         depth++;
         wasm_trap_t * trap = nullptr;
-        wasmtime_error_t * failed = wasmtime_func_call(context, &function, args, count, results, resultCount, &trap);
+        wasmtime_error_t * failed = wasmtime_func_call(wasmtime_store_context(store), &function, args, count, results, resultCount, &trap);
         depth--;
+        owner.calls--;
+        if (outer)
+        {
+                owner.deadline = INT64_MAX;
+        }
         if (!failed && !trap)
         {
                 return true;
         }
-        wasmtime_trap_code_t code = 0;
-        bool interrupted = trap && wasmtime_trap_code(trap, &code) && code == WASMTIME_TRAP_CODE_INTERRUPT;
+        bool overran = std::exchange(owner.overran, false);
         std::string why = WasmError(failed, trap);
         faulted = true;
-        runtime->Trace(SCRIPT_LEVEL_ERROR, file + ": " + what + (interrupted ? " ran for more than " + std::to_string(ms) + " ms and was stopped" : " failed: " + why) + "; the module starts again on the next tick");
+        owner.Trace(SCRIPT_LEVEL_ERROR, file + ": " + what + (overran ? " ran for over " + std::to_string(owner.budgetMs) + " ms" : " failed: " + why) + "; the module starts again on the next tick");
+        if (wasmtime_memory_data_size(wasmtime_store_context(store), &memory) + 65536 > (size_t)owner.memoryMost)
+        {
+                owner.Condemn("used all of their " + std::to_string(owner.memoryMost / (1024 * 1024)) + " MB of memory");
+        }
+        else if (overran && ScriptStrike(&owner.budgetStrikes, Clock()))
+        {
+                owner.Condemn("ran over their " + std::to_string(owner.budgetMs) + " ms budget 3 times in 10 s");
+        }
         return false;
 }
 
-WasmScriptRuntime::WasmScriptRuntime(ScriptResource * owner, const ScriptResourceInfo & described) : resource(owner), info(described), name(described.name), root(described.root), sdk(std::string(g_host->folder) + "/engine"), cache(std::string(g_host->folder) + "/cache/" + described.name), memoryMost(std::clamp<int64_t>((int64_t)described.memoryMax, 16ll * 1024 * 1024, 4ll * 1024 * 1024 * 1024))
+WasmScriptRuntime::WasmScriptRuntime(ScriptResource * owner, const ScriptResourceInfo & described) : resource(owner), info(described), name(described.name), root(described.root), sdk(std::string(g_host->folder) + "/game"), cache(std::string(g_host->folder) + "/cache/" + described.name), memoryMost(std::clamp<int64_t>((int64_t)described.memoryMax, 16ll * 1024 * 1024, 4ll * 1024 * 1024 * 1024))
 {
 }
 
@@ -824,6 +876,33 @@ WasmScriptRuntime::~WasmScriptRuntime()
 void WasmScriptRuntime::Trace(ScriptLevel level, const std::string & text) const
 {
         g_host->Trace(resource, level, text.data(), text.size());
+}
+
+void WasmScriptRuntime::Condemn(const std::string & why)
+{
+        if (condemned)
+        {
+                return;
+        }
+        condemned = true;
+        g_host->ResourceCondemn(resource, ("Its WebAssembly modules " + why).c_str());
+}
+
+bool WasmScriptRuntime::Revive()
+{
+        if (!condemned || calls > 0)
+        {
+                return !condemned;
+        }
+        condemned = false;
+        strikes = {};
+        budgetStrikes = {};
+        for (const auto & module : modules)
+        {
+                module->faulted = false;
+                wasmtime_store_limiter(module->store, (int64_t)wasmtime_memory_data_size(wasmtime_store_context(module->store), &module->memory) + 4 * 1024 * 1024, -1, -1, -1, -1);
+        }
+        return true;
 }
 
 void WasmScriptRuntime::Listen(WasmModule & module, int channel, bool raw, std::string event, bool on)
@@ -874,7 +953,9 @@ bool WasmScriptRuntime::Instantiate(const std::shared_ptr<WasmModule> & module)
         module->runtime = this;
         module->store = wasmtime_store_new(WasmEngine(), nullptr, nullptr);
         wasmtime_store_limiter(module->store, memoryMost, -1, -1, -1, -1);
+        wasmtime_store_epoch_deadline_callback(module->store, ModuleEpoch, module.get(), nullptr);
         wasmtime_context_t * context = wasmtime_store_context(module->store);
+        wasmtime_context_set_epoch_deadline(context, 1);
         module->linker = wasmtime_linker_new(WasmEngine());
         wasmtime_linker_allow_shadowing(module->linker, true);
         wasmtime_error_t * failed = wasmtime_linker_define_wasi(module->linker);
@@ -888,8 +969,9 @@ bool WasmScriptRuntime::Instantiate(const std::shared_ptr<WasmModule> & module)
         wasm_trap_t * trap = nullptr;
         if (!failed)
         {
-                wasmtime_context_set_epoch_deadline(context, Deadline(info.startMs));
+                deadline = Clock() + (int64_t)info.startMs * 1000000;
                 failed = wasmtime_linker_instantiate(module->linker, context, module->module, &module->instance, &trap);
+                deadline = INT64_MAX;
         }
         if (failed || trap)
         {
@@ -919,11 +1001,11 @@ bool WasmScriptRuntime::Instantiate(const std::shared_ptr<WasmModule> & module)
         }
         module->memory = memory.of.memory;
         wasmtime_func_t initialize;
-        if (exported("_initialize", initialize) && !module->Call(initialize, nullptr, 0, nullptr, 0, "_initialize", info.startMs))
+        if (exported("_initialize", initialize) && !module->Call(initialize, nullptr, 0, nullptr, 0, "_initialize", true))
         {
                 return false;
         }
-        return module->Call(module->start, nullptr, 0, nullptr, 0, "its Server block", info.startMs);
+        return module->Call(module->start, nullptr, 0, nullptr, 0, "its Server block", true);
 }
 
 bool WasmScriptRuntime::LoadFile(const char * file)
@@ -1009,6 +1091,10 @@ bool WasmScriptRuntime::Finish()
 
 void WasmScriptRuntime::Tick(uint64_t now)
 {
+        if (condemned)
+        {
+                return;
+        }
         for (size_t i = 0; i < modules.size(); i++)
         {
                 std::shared_ptr<WasmModule> & module = modules[i];
@@ -1016,9 +1102,9 @@ void WasmScriptRuntime::Tick(uint64_t now)
                 {
                         continue;
                 }
-                if (ScriptStrike(&strikes, (int64_t)g_host->Now() * 1000000))
+                if (ScriptStrike(&strikes, Clock()))
                 {
-                        g_host->ResourceCondemn(resource, "its WebAssembly modules failed too often");
+                        Condemn("failed 3 times in 10 s");
                         return;
                 }
                 auto fresh = std::make_shared<WasmModule>();
@@ -1037,7 +1123,7 @@ void WasmScriptRuntime::Tick(uint64_t now)
         for (const auto & module : targets)
         {
                 wasmtime_val_t args[1] = { I64((int64_t)now) };
-                module->Call(module->tick, args, 1, nullptr, 0, "a tick", info.callMs);
+                module->Call(module->tick, args, 1, nullptr, 0, "a tick", false);
         }
 }
 
@@ -1055,7 +1141,7 @@ void WasmScriptRuntime::TriggerEvent(ScriptChannel channel, std::string_view eve
                 if (named.at && bytes.at)
                 {
                         wasmtime_val_t args[7] = { I32((int32_t)channel), I32((int32_t)named.at), I32((int32_t)event.size()), I32((int32_t)bytes.at), I32((int32_t)payload.size()), I32(source), I32(raw ? 1 : 0) };
-                        module->Call(module->event, args, 7, nullptr, 0, ("event " + std::string(event)).c_str(), info.callMs);
+                        module->Call(module->event, args, 7, nullptr, 0, ("event " + std::string(event)).c_str(), false);
                 }
         }
 }
@@ -1078,7 +1164,7 @@ int WasmScriptRuntime::CallRef(std::string_view event, std::string_view payload,
                         if (named.at && bytes.at && from.at)
                         {
                                 wasmtime_val_t args[6] = { I32((int32_t)named.at), I32((int32_t)event.size()), I32((int32_t)bytes.at), I32((int32_t)payload.size()), I32((int32_t)from.at), I32((int32_t)callerName.size()) }, results[1] = {};
-                                status = module->Call(module->call, args, 6, results, 1, ("export " + std::string(event)).c_str(), info.callMs) ? results[0].of.i32 : 2;
+                                status = module->Call(module->call, args, 6, results, 1, ("export " + std::string(event)).c_str(), false) ? results[0].of.i32 : 2;
                         }
                 }
                 std::string answer;
@@ -1125,7 +1211,7 @@ int WasmScriptRuntime::Handlers()
         for (const auto & module : modules)
         {
                 wasmtime_val_t results[1] = {};
-                if (module->Call(module->handlers, nullptr, 0, results, 1, "__engine_handlers", info.callMs))
+                if (module->Call(module->handlers, nullptr, 0, results, 1, "__engine_handlers", false))
                 {
                         total += results[0].of.i32;
                 }
@@ -1160,7 +1246,7 @@ namespace
                 [](const void * runtime) { return ((WasmScriptRuntime *)runtime)->Handlers(); },
                 [](void * runtime) { return ((WasmScriptRuntime *)runtime)->Finish(); },
                 [](const void * runtime, ScriptChannel channel, const char * name, size_t nameSize, bool raw) { return ((const WasmScriptRuntime *)runtime)->Listens(channel, std::string_view(name, nameSize), raw); },
-                nullptr,
+                [](void * runtime) { return ((WasmScriptRuntime *)runtime)->Revive(); },
         };
 }
 
