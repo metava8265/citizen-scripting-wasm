@@ -1084,6 +1084,8 @@ bool WasmScriptRuntime::Finish()
                 {
                         continue;
                 }
+                int64_t began = Clock();
+                bool compiledNow = false;
                 std::string stem = std::filesystem::path(file).replace_extension().string();
                 std::string path = root + "/" + file;
                 std::string wasmFile = path;
@@ -1129,15 +1131,27 @@ bool WasmScriptRuntime::Finish()
                                         all = false;
                                         continue;
                                 }
+                                compiledNow = true;
                         }
                 }
                 std::string why;
-                wasmtime_module_t * code = LoadWasmFile(wasmFile, folder, why);
+                wasmtime_module_t * code = LoadWasmFile(wasmFile, folder, cache + "/" + stem, why);
+                std::error_code touched;
+                std::filesystem::last_write_time(cache, std::filesystem::file_time_type::clock::now(), touched);
                 if (!code)
                 {
                         Trace(SCRIPT_LEVEL_ERROR, why);
                         all = false;
                         continue;
+                }
+                std::string ms = std::to_string((Clock() - began) / 1000000);
+                if (compiledNow)
+                {
+                        Trace(SCRIPT_LEVEL_INFO, "Successfully compiled " + file + ", sandboxed (" + ms + " ms)");
+                }
+                else if (!file.ends_with(".wasm"))
+                {
+                        Trace(SCRIPT_LEVEL_INFO, file + ": source unchanged, using cache (" + ms + " ms)");
                 }
                 auto module = std::make_shared<WasmModule>();
                 module->file = file;
@@ -1324,6 +1338,22 @@ extern "C" __attribute__((visibility("default"))) const IScriptRuntime * ScriptP
                 return nullptr;
         }
         g_host = host;
+        std::filesystem::path cache = std::filesystem::path(host->folder) / "cache";
+        std::error_code error;
+        std::filesystem::create_directories(cache, error);
+        std::vector<std::filesystem::directory_entry> folders;
+        for (const auto & entry : std::filesystem::directory_iterator(cache, error))
+        {
+                if (entry.is_directory(error))
+                {
+                        folders.push_back(entry);
+                }
+        }
+        std::sort(folders.begin(), folders.end(), [](const auto & a, const auto & b) { std::error_code ignored; return a.last_write_time(ignored) > b.last_write_time(ignored); });
+        for (size_t i = 64; i < folders.size(); i++)
+        {
+                std::filesystem::remove_all(folders[i].path(), error);
+        }
         if (LandlockAbi() < 1)
         {
                 std::string text = "The WebAssembly runtime can't compile C++ files: the kernel has no Landlock (Linux 5.13 or later); prebuilt .wasm files still load";

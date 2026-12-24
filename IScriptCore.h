@@ -531,7 +531,7 @@ int LandlockAbi();
 bool HasCppEntry(std::string_view text);
 bool WasmIsCurrent(const std::string & wasmFile, const std::string & sdk);
 bool CompileCpp(const std::string & source, const std::string & wasmFile, const std::string & root, const std::string & sdk, std::string & log);
-wasmtime_module_t * LoadWasmFile(const std::string & path, const std::string & root, std::string & error);
+wasmtime_module_t * LoadWasmFile(const std::string & path, const std::string & root, const std::string & compiledStem, std::string & error);
 
 class WasmScriptRuntime;
 

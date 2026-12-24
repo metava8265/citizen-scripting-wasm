@@ -364,6 +364,14 @@ namespace
                 }
                 std::error_code error;
                 std::filesystem::create_directories(cache, error);
+                for (const auto & entry : std::filesystem::directory_iterator(cache, error))
+                {
+                        std::string name = entry.path().filename().string();
+                        if (name.starts_with("engine-") && name.ends_with(".pch"))
+                        {
+                                std::filesystem::remove(entry.path(), error);
+                        }
+                }
                 std::string temporary = pch + ".tmp-" + std::to_string(getpid());
                 std::vector<std::string> args = Cpp(toolchain);
                 args.insert(args.end(), { "-Wno-unused-command-line-argument", "-ffile-prefix-map=" + sdk + "/=game/", "-ffile-prefix-map=" + RealPath(sdk) + "/=game/", "-x", "c++-header", "-I" + sdk, sdk + "/core.h", "-o", temporary });
@@ -711,7 +719,7 @@ bool WasmIsCurrent(const std::string & wasmFile, const std::string & sdk)
         });
 }
 
-wasmtime_module_t * LoadWasmFile(const std::string & path, const std::string & root, std::string & error)
+wasmtime_module_t * LoadWasmFile(const std::string & path, const std::string & root, const std::string & compiledStem, std::string & error)
 {
         int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
         std::string real = fd >= 0 ? RealPath("/proc/self/fd/" + std::to_string(fd)) : std::string();
@@ -733,11 +741,42 @@ wasmtime_module_t * LoadWasmFile(const std::string & path, const std::string & r
                 bytes.append(chunk, (size_t)read);
         }
         close(fd);
+        std::string compiled = compiledStem + "-" + Fnv(bytes) + ".cwasm";
         wasmtime_module_t * module = nullptr;
+        if (access(compiled.c_str(), R_OK) == 0)
+        {
+                wasmtime_error_t * failed = wasmtime_module_deserialize_file(WasmEngine(), compiled.c_str(), &module);
+                if (!failed)
+                {
+                        return module;
+                }
+                wasmtime_error_delete(failed);
+                module = nullptr;
+        }
         if (wasmtime_error_t * failed = wasmtime_module_new(WasmEngine(), (const uint8_t *)bytes.data(), bytes.size(), &module))
         {
                 error = path + " isn't a WebAssembly module this runtime can load: " + WasmError(failed, nullptr);
                 return nullptr;
         }
+        wasm_byte_vec_t serialized{};
+        if (wasmtime_error_t * failed = wasmtime_module_serialize(module, &serialized))
+        {
+                wasmtime_error_delete(failed);
+                return module;
+        }
+        std::filesystem::path folder = std::filesystem::path(compiled).parent_path();
+        std::string prefix = std::filesystem::path(compiledStem).filename().string() + "-";
+        std::error_code ignored;
+        std::filesystem::create_directories(folder, ignored);
+        for (const auto & entry : std::filesystem::directory_iterator(folder, ignored))
+        {
+                std::string name = entry.path().filename().string();
+                if (name.starts_with(prefix) && name.ends_with(".cwasm") && entry.path() != compiled)
+                {
+                        std::filesystem::remove(entry.path(), ignored);
+                }
+        }
+        WriteText(compiled, std::string_view((const char *)serialized.data, serialized.size));
+        wasm_byte_vec_delete(&serialized);
         return module;
 }
