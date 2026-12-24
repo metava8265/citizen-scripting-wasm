@@ -322,12 +322,12 @@ namespace
 
         std::vector<std::string> Cpp(const Toolchain & toolchain)
         {
-                return { toolchain.root + "/bin/clang++", "--target=wasm32-wasip1", "--sysroot=" + toolchain.root + "/share/wasi-sysroot", "-std=c++23", "-O2", "-fwasm-exceptions", "-mllvm", "-wasm-use-legacy-eh=false", "-g", "-fdebug-compilation-dir=." };
+                return { toolchain.root + "/bin/clang++", "--target=wasm32-wasip1", "--sysroot=" + toolchain.root + "/share/wasi-sysroot", "-std=c++23", "-O2", "-fwasm-exceptions", "-mllvm", "-wasm-use-legacy-eh=false", "-gline-tables-only", "-fdebug-compilation-dir=." };
         }
 
         std::vector<std::string> LinkFlags()
         {
-                return { "-mexec-model=reactor", "-Wl,--export-memory", "-lunwind" };
+                return { "-Wno-unused-command-line-argument", "-mexec-model=reactor", "-Wl,--export-memory", "-lunwind" };
         }
 
         Sandbox ToolchainSandbox(const Toolchain & toolchain, std::vector<std::string> read, std::vector<std::string> write, const std::string & temporary)
