@@ -527,6 +527,7 @@ bool ProcessFailed(const ProcessResult & result, std::string & reason);
 std::string WasmError(wasmtime_error_t * error, wasm_trap_t * trap);
 wasm_engine_t * WasmEngine();
 
+int LandlockAbi();
 bool HasCppEntry(std::string_view text);
 bool WasmIsCurrent(const std::string & wasmFile, const std::string & sdk);
 bool CompileCpp(const std::string & source, const std::string & wasmFile, const std::string & root, const std::string & sdk, std::string & log);
@@ -555,6 +556,7 @@ struct WasmModule
         std::set<Listened> listening;
         std::string stdio;
         uint32_t scratch = 0;
+        int64_t limit = 0;
         int depth = 0;
         bool faulted = false;
         bool gone = false;
@@ -579,6 +581,8 @@ public:
 
         struct Worker : Job
         {
+                int64_t limit = 0;
+                int64_t deadline = 0;
                 bool failed = false;
                 std::string result;
                 std::string stdio;
@@ -601,6 +605,7 @@ public:
         int Handlers();
         bool Listens(ScriptChannel channel, std::string_view name, bool raw) const;
         bool Revive();
+        int64_t Spare(const WasmModule * except) const;
 
         ScriptResource * resource = nullptr;
         ScriptResourceInfo info{};

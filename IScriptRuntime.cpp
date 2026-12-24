@@ -15,6 +15,11 @@ namespace
                 return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
         }
 
+        void Limit(wasmtime_store_t * store, int64_t memory)
+        {
+                wasmtime_store_limiter(store, std::max<int64_t>(memory, 0), 1 << 20, 4, 4, 1);
+        }
+
         wasmtime_val_t I32(int32_t value)
         {
                 wasmtime_val_t out{};
@@ -477,20 +482,25 @@ namespace
 
         wasmtime_error_t * WorkerEpoch(wasmtime_context_t *, void * env, uint64_t * delta, wasmtime_update_deadline_kind_t * kind)
         {
-                if (((WasmScriptRuntime::Worker *)env)->cancelled.load(std::memory_order_relaxed))
+                auto & worker = *(WasmScriptRuntime::Worker *)env;
+                if (worker.cancelled.load(std::memory_order_relaxed))
                 {
                         return wasmtime_error_new("the worker was cancelled");
+                }
+                if (Clock() >= worker.deadline)
+                {
+                        return wasmtime_error_new("the worker ran for more than 60 s");
                 }
                 *delta = 1;
                 *kind = WASMTIME_UPDATE_DEADLINE_CONTINUE;
                 return nullptr;
         }
 
-        void RunWorker(std::shared_ptr<WasmScriptRuntime::Worker> worker, wasmtime_module_t * code, std::string function, std::string input, int64_t memoryMost)
+        void RunWorker(std::shared_ptr<WasmScriptRuntime::Worker> worker, wasmtime_module_t * code, std::string function, std::string input)
         {
                 static wasm_functype_t * logType = FunctionType({ WASM_I32, WASM_I32, WASM_I32 }, {});
                 wasmtime_store_t * store = wasmtime_store_new(WasmEngine(), nullptr, nullptr);
-                wasmtime_store_limiter(store, memoryMost, -1, -1, -1, -1);
+                Limit(store, worker->limit);
                 wasmtime_context_t * context = wasmtime_store_context(store);
                 wasmtime_context_set_epoch_deadline(context, 1);
                 wasmtime_store_epoch_deadline_callback(store, WorkerEpoch, worker.get(), nullptr);
@@ -569,12 +579,20 @@ namespace
                         results[0] = I32(Failed(runtime, "a resource runs at most 8 workers at once"));
                         return nullptr;
                 }
+                int64_t limit = std::min(runtime.Spare(nullptr), runtime.memoryMost / 4);
+                if (limit < 1024 * 1024)
+                {
+                        results[0] = I32(Failed(runtime, "less than 1 MB of " + runtime.name + "'s memory is left, too little for a worker"));
+                        return nullptr;
+                }
                 auto worker = std::make_shared<WasmScriptRuntime::Worker>();
                 worker->owner = &module;
+                worker->limit = limit;
+                worker->deadline = Clock() + (int64_t)60 * 1000000000;
                 wasmtime_module_t * code = wasmtime_module_clone(module.module);
                 try
                 {
-                        worker->thread = std::thread(RunWorker, worker, code, std::move(function), std::move(input), runtime.memoryMost);
+                        worker->thread = std::thread(RunWorker, worker, code, std::move(function), std::move(input));
                 }
                 catch (...)
                 {
@@ -830,6 +848,11 @@ bool WasmModule::Call(const wasmtime_func_t & function, const wasmtime_val_t * a
                 owner.budgetMs = start || g_host->ResourceQuotaLeft(owner.resource) == INT64_MAX ? owner.info.startMs : owner.info.callMs;
                 owner.deadline = Clock() + (int64_t)owner.budgetMs * 1000000;
         }
+        if (depth == 0)
+        {
+                limit = owner.Spare(this);
+                Limit(store, limit);
+        }
         owner.calls++;
         depth++;
         wasm_trap_t * trap = nullptr;
@@ -848,7 +871,7 @@ bool WasmModule::Call(const wasmtime_func_t & function, const wasmtime_val_t * a
         std::string why = WasmError(failed, trap);
         faulted = true;
         owner.Trace(SCRIPT_LEVEL_ERROR, file + ": " + what + (overran ? " ran for over " + std::to_string(owner.budgetMs) + " ms and was stopped (" : " failed (") + why + "); the module starts again on the next tick");
-        if (wasmtime_memory_data_size(wasmtime_store_context(store), &memory) + 65536 > (size_t)owner.memoryMost)
+        if ((int64_t)wasmtime_memory_data_size(wasmtime_store_context(store), &memory) + 65536 > limit)
         {
                 owner.Condemn("used all of their " + std::to_string(owner.memoryMost / (1024 * 1024)) + " MB of memory");
         }
@@ -911,12 +934,29 @@ bool WasmScriptRuntime::Revive()
         condemned = false;
         strikes = {};
         budgetStrikes = {};
+        memoryMost += 4 * 1024 * 1024 - Spare(nullptr);
         for (const auto & module : modules)
         {
                 module->faulted = false;
-                wasmtime_store_limiter(module->store, (int64_t)wasmtime_memory_data_size(wasmtime_store_context(module->store), &module->memory) + 4 * 1024 * 1024, -1, -1, -1, -1);
         }
         return true;
+}
+
+int64_t WasmScriptRuntime::Spare(const WasmModule * except) const
+{
+        int64_t left = memoryMost;
+        for (const auto & module : modules)
+        {
+                if (module.get() != except && !module->gone && module->store)
+                {
+                        left -= (int64_t)wasmtime_memory_data_size(wasmtime_store_context(module->store), &module->memory);
+                }
+        }
+        for (const auto & [id, worker] : workers)
+        {
+                left -= worker->limit;
+        }
+        return left;
 }
 
 void WasmScriptRuntime::Listen(WasmModule & module, int channel, bool raw, std::string event, bool on)
@@ -966,7 +1006,8 @@ bool WasmScriptRuntime::Instantiate(const std::shared_ptr<WasmModule> & module)
         static wasm_functype_t * types[sizeof(IMPORTS) / sizeof(IMPORTS[0])] = {};
         module->runtime = this;
         module->store = wasmtime_store_new(WasmEngine(), nullptr, nullptr);
-        wasmtime_store_limiter(module->store, memoryMost, -1, -1, -1, -1);
+        module->limit = Spare(module.get());
+        Limit(module->store, module->limit);
         wasmtime_store_epoch_deadline_callback(module->store, ModuleEpoch, module.get(), nullptr);
         wasmtime_context_t * context = wasmtime_store_context(module->store);
         wasmtime_context_set_epoch_deadline(context, 1);
@@ -1279,5 +1320,10 @@ extern "C" __attribute__((visibility("default"))) const IScriptRuntime * ScriptP
                 return nullptr;
         }
         g_host = host;
+        if (LandlockAbi() < 1)
+        {
+                std::string text = "The WebAssembly runtime can't compile C++ files: the kernel has no Landlock (Linux 5.13 or later); prebuilt .wasm files still load";
+                g_host->EngineLog("scripting", SCRIPT_LEVEL_WARNING, text.data(), text.size());
+        }
         return &RUNTIME;
 }

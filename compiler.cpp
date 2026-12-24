@@ -173,10 +173,11 @@ namespace
 
         bool EnterSandbox(const Sandbox & sandbox, std::string & error)
         {
-                static const int abi = (int)syscall(SYS_landlock_create_ruleset, nullptr, 0, LANDLOCK_CREATE_RULESET_VERSION);
+                int abi = LandlockAbi();
                 if (abi < 1)
                 {
-                        return true;
+                        error = "the kernel has no Landlock (Linux 5.13 or later), so C++ files can't be compiled in their sandbox";
+                        return false;
                 }
                 uint64_t fileAccess = LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_READ_FILE;
                 if (abi >= 3)
@@ -399,6 +400,12 @@ namespace
                 }
                 return read;
         }
+}
+
+int LandlockAbi()
+{
+        static const int abi = (int)syscall(SYS_landlock_create_ruleset, nullptr, 0, LANDLOCK_CREATE_RULESET_VERSION);
+        return abi;
 }
 
 bool CompileCpp(const std::string & source, const std::string & wasmFile, const std::string & root, const std::string & sdk, std::string & log)
