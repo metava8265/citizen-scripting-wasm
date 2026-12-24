@@ -37,6 +37,27 @@ namespace
                 return out;
         }
 
+        bool ProcessFailed(const ProcessResult & result, std::string & reason)
+        {
+                if (!result.started)
+                {
+                        reason = "it couldn't be started";
+                }
+                else if (result.timedOut)
+                {
+                        reason = "it ran past the 60 s a resource's C++ gets to compile";
+                }
+                else if (result.exitCode != 0)
+                {
+                        reason = "exit code " + std::to_string(result.exitCode);
+                }
+                else
+                {
+                        return false;
+                }
+                return true;
+        }
+
         bool ReadText(const std::string & path, std::string & data)
         {
                 FILE * file = fopen(path.c_str(), "rb");
@@ -572,27 +593,6 @@ bool CompileCpp(const std::string & source, const std::string & wasmFile, const 
         std::filesystem::remove_all(temporary, error);
         unlink(overlay.c_str());
         return ok;
-}
-
-bool ProcessFailed(const ProcessResult & result, std::string & reason)
-{
-        if (!result.started)
-        {
-                reason = "it couldn't be started";
-        }
-        else if (result.timedOut)
-        {
-                reason = "it ran past the 60 s a resource's C++ gets to compile";
-        }
-        else if (result.exitCode != 0)
-        {
-                reason = "exit code " + std::to_string(result.exitCode);
-        }
-        else
-        {
-                return false;
-        }
-        return true;
 }
 
 ProcessResult SpawnProgram(const std::vector<std::string> & args, size_t outputMost, int timeoutMs, const SpawnOptions & options)

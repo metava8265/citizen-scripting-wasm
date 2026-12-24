@@ -523,7 +523,6 @@ struct SpawnOptions
 };
 
 ProcessResult SpawnProgram(const std::vector<std::string> & args, size_t outputMost, int timeoutMs, const SpawnOptions & options);
-bool ProcessFailed(const ProcessResult & result, std::string & reason);
 std::string WasmError(wasmtime_error_t * error, wasm_trap_t * trap);
 wasm_engine_t * WasmEngine();
 
