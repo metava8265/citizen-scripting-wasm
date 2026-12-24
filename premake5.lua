@@ -5,18 +5,21 @@ workspace "citizen-scripting-wasm"
         architecture "x86_64"
         language "C++"
         cppdialect "C++23"
+        toolset "clang"
         location "build"
 
 project "citizen-scripting-wasm"
         kind "SharedLib"
-        targetname "citizen-scripting-wasm"
+        targetname "wasm"
         targetprefix "lib"
+        targetdir "build/webassembly"
         files {
-                "src/WasmComponentHost.cpp",
-                "src/WasmScriptRuntime.cpp",
-                "src/Component.cpp",
+                "compiler.cpp",
+                "IScriptRuntime.cpp",
         }
-        includedirs { ".", "include" }
+        includedirs { "." }
+        visibility "Hidden"
+        pic "On"
         component()
         filter "configurations:Debug"
                 symbols "On"
@@ -24,12 +27,7 @@ project "citizen-scripting-wasm"
         filter "configurations:Release"
                 optimize "On"
         filter {}
-        makesettings [[
-                .DEFAULT_GOAL := all
-                SDK_SOURCES = ../include/cfx.h ../include/cfx.rs ../src/natives/all.h ../src/natives/all.rs
-                ../src/sdk.blob: $(SDK_SOURCES) ../tools/native_db.py ; @echo Embedding SDK && python3 ../tools/native_db.py --embed-only --embed $@
-                obj/Debug/WasmScriptRuntime.o obj/Release/WasmScriptRuntime.o: ../src/sdk.blob
-        ]]
         postbuildcommands {
-                '{COPYFILE} "%{wks.location}/../component.json" "%{cfg.buildtarget.directory}/libcitizen-scripting-wasm.json"'
+                '{RMDIR} "%{cfg.buildtarget.directory}/engine"',
+                '{COPYDIR} "%{wks.location}/../engine" "%{cfg.buildtarget.directory}/engine"',
         }
