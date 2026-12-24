@@ -58,15 +58,19 @@ namespace
         {
                 WasmModule & module;
                 size_t size;
+                bool owned;
                 uint32_t at;
 
-                Placed(WasmModule & into, std::string_view bytes) : module(into), size(bytes.size()), at(into.Copy(bytes))
+                Placed(WasmModule & into, std::string_view bytes, size_t & used) : module(into), size(bytes.size()), owned(into.depth > 0 || !into.scratch || used + bytes.size() > 65536), at(owned ? into.Copy(bytes) : into.Stage(bytes, used))
                 {
                 }
 
                 ~Placed()
                 {
-                        module.Free(at, size);
+                        if (owned)
+                        {
+                                module.Free(at, size);
+                        }
                 }
         };
 
@@ -756,6 +760,7 @@ wasm_engine_t * WasmEngine()
 {
         static wasm_engine_t * engine = []
         {
+                setenv("WASMTIME_BACKTRACE_DETAILS", "1", 1);
                 wasm_config_t * config = wasm_config_new();
                 wasmtime_config_epoch_interruption_set(config, true);
                 if (wasmtime_error_t * failed = wasmtime_config_cache_config_load(config, nullptr))
@@ -791,6 +796,14 @@ uint32_t WasmModule::Copy(std::string_view bytes)
                 return 0;
         }
         memcpy(wasmtime_memory_data(context, &memory) + at, bytes.data(), bytes.size());
+        return at;
+}
+
+uint32_t WasmModule::Stage(std::string_view bytes, size_t & used)
+{
+        uint32_t at = scratch + (uint32_t)used;
+        memcpy(wasmtime_memory_data(wasmtime_store_context(store), &memory) + at, bytes.data(), bytes.size());
+        used += bytes.size();
         return at;
 }
 
@@ -833,7 +846,7 @@ bool WasmModule::Call(const wasmtime_func_t & function, const wasmtime_val_t * a
         bool overran = std::exchange(owner.overran, false);
         std::string why = WasmError(failed, trap);
         faulted = true;
-        owner.Trace(SCRIPT_LEVEL_ERROR, file + ": " + what + (overran ? " ran for over " + std::to_string(owner.budgetMs) + " ms" : " failed: " + why) + "; the module starts again on the next tick");
+        owner.Trace(SCRIPT_LEVEL_ERROR, file + ": " + what + (overran ? " ran for over " + std::to_string(owner.budgetMs) + " ms and was stopped (" : " failed (") + why + "); the module starts again on the next tick");
         if (wasmtime_memory_data_size(wasmtime_store_context(store), &memory) + 65536 > (size_t)owner.memoryMost)
         {
                 owner.Condemn("used all of their " + std::to_string(owner.memoryMost / (1024 * 1024)) + " MB of memory");
@@ -1005,6 +1018,12 @@ bool WasmScriptRuntime::Instantiate(const std::shared_ptr<WasmModule> & module)
         {
                 return false;
         }
+        wasmtime_val_t scratchSize[1] = { I32(65536) }, scratchAt[1] = {};
+        if (!module->Call(module->alloc, scratchSize, 1, scratchAt, 1, "__engine_alloc", true))
+        {
+                return false;
+        }
+        module->scratch = U32(scratchAt[0]);
         return module->Call(module->start, nullptr, 0, nullptr, 0, "its Server block", true);
 }
 
@@ -1137,7 +1156,8 @@ void WasmScriptRuntime::TriggerEvent(ScriptChannel channel, std::string_view eve
                 {
                         continue;
                 }
-                Placed named(*module, event), bytes(*module, payload);
+                size_t used = 0;
+                Placed named(*module, event, used), bytes(*module, payload, used);
                 if (named.at && bytes.at)
                 {
                         wasmtime_val_t args[7] = { I32((int32_t)channel), I32((int32_t)named.at), I32((int32_t)event.size()), I32((int32_t)bytes.at), I32((int32_t)payload.size()), I32(source), I32(raw ? 1 : 0) };
@@ -1160,7 +1180,8 @@ int WasmScriptRuntime::CallRef(std::string_view event, std::string_view payload,
                 replied = false;
                 int status = 2;
                 {
-                        Placed named(*module, event), bytes(*module, payload), from(*module, callerName);
+                        size_t used = 0;
+                        Placed named(*module, event, used), bytes(*module, payload, used), from(*module, callerName, used);
                         if (named.at && bytes.at && from.at)
                         {
                                 wasmtime_val_t args[6] = { I32((int32_t)named.at), I32((int32_t)event.size()), I32((int32_t)bytes.at), I32((int32_t)payload.size()), I32((int32_t)from.at), I32((int32_t)callerName.size()) }, results[1] = {};

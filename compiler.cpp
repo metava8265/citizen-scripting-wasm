@@ -310,7 +310,7 @@ namespace
 
         std::vector<std::string> ZigCpp(const Zig & zig)
         {
-                return { zig.exe, "c++", "-target", "wasm32-wasi", "-std=c++23", "-O2", "-fno-exceptions", "-mexec-model=reactor", "-g0", "-Wl,--export-memory", "-Wl,--strip-debug" };
+                return { zig.exe, "c++", "-target", "wasm32-wasi", "-std=c++23", "-O2", "-fno-exceptions", "-mexec-model=reactor", "-g", "-fdebug-compilation-dir=.", "-Wl,--export-memory" };
         }
 
         std::string ZigCache()
@@ -400,7 +400,7 @@ namespace
                 std::filesystem::create_directories(cache, error);
                 std::string temporary = pch + ".tmp-" + std::to_string(getpid());
                 std::vector<std::string> args = ZigCpp(zig);
-                args.insert(args.end(), { "-Wno-unused-command-line-argument", "-x", "c++-header", "-I" + sdk, sdk + "/core.h", "-o", temporary });
+                args.insert(args.end(), { "-Wno-unused-command-line-argument", "-ffile-prefix-map=" + sdk + "/=game/", "-ffile-prefix-map=" + RealPath(sdk) + "/=game/", "-x", "c++-header", "-I" + sdk, sdk + "/core.h", "-o", temporary });
                 ProcessResult result = RunSandboxed(args, ZigSandbox(zig, { sdk }, { cache }, cache), 300000);
                 std::string reason;
                 if (ProcessFailed(result, reason) || rename(temporary.c_str(), pch.c_str()) != 0)
@@ -506,7 +506,7 @@ bool CompileCpp(const std::string & source, const std::string & wasmFile, const 
         {
                 std::string pch = Pch(sdk, cache, zig, log);
                 std::vector<std::string> args = ZigCpp(zig);
-                args.insert(args.end(), { "-ivfsoverlay", overlay, "-I" + sdk });
+                args.insert(args.end(), { "-ivfsoverlay", overlay, "-I" + sdk, "-ffile-prefix-map=" + root + "/=", "-ffile-prefix-map=" + RealPath(root) + "/=", "-ffile-prefix-map=" + sdk + "/=game/", "-ffile-prefix-map=" + sdkReal + "/=game/" });
                 if (pch.empty())
                 {
                         args.insert(args.end(), { "-include", sdk + "/core.h" });

@@ -554,11 +554,13 @@ struct WasmModule
         wasmtime_func_t handlers{};
         std::set<Listened> listening;
         std::string stdio;
+        uint32_t scratch = 0;
         int depth = 0;
         bool faulted = false;
         bool gone = false;
 
         uint32_t Copy(std::string_view bytes);
+        uint32_t Stage(std::string_view bytes, size_t & used);
         void Free(uint32_t at, size_t size);
         bool Call(const wasmtime_func_t & function, const wasmtime_val_t * args, size_t count, wasmtime_val_t * results, size_t resultCount, const char * what, bool start);
 };
