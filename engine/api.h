@@ -166,14 +166,25 @@ namespace engine
                         };
                 }
 
+                inline void eventLimit(const std::string & name, const std::optional<RateLimit> & rate)
+                {
+                        if (rate)
+                        {
+                                service("events.limit", { name, rate->perSecond, Value(rate->burst), (bool)rate->onLimited });
+                                limit(0, name, *rate);
+                        }
+                }
+
+                inline int64_t clockMs(clockid_t which)
+                {
+                        timespec now{};
+                        clock_gettime(which, &now);
+                        return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+                }
+
                 inline bool playerExists(int player)
                 {
                         return player > 0 && ask("players", "exists", { player }).asBool();
-                }
-
-                inline bool ownPath(std::string_view path)
-                {
-                        return !path.empty() && path[0] != '/' && path[0] != '@' && !(path.size() > 1 && path[1] == ':') && path.find("..") == std::string_view::npos;
                 }
 
                 inline std::optional<Value> vehicleReport(int64_t netId)
@@ -503,11 +514,7 @@ namespace engine
         Off onClient(std::string name, F handler, std::optional<RateLimit> limit = std::nullopt)
         {
                 uint64_t id = detail::listen(1, false, name, detail::Listener{ 0, [handler](int source, const Args & args) mutable { detail::apply(handler, args, source); }, nullptr });
-                if (limit)
-                {
-                        detail::service("events.limit", { name, limit->perSecond, Value(limit->burst), (bool)limit->onLimited });
-                        detail::limit(0, name, *limit);
-                }
+                detail::eventLimit(name, limit);
                 return [name, id] { return detail::unlisten(1, false, name, id); };
         }
 
@@ -521,11 +528,7 @@ namespace engine
         inline Off onClientRaw(std::string name, std::function<void(int player, std::string_view bytes)> handler, std::optional<RateLimit> limit = std::nullopt)
         {
                 uint64_t id = detail::listen(1, true, name, detail::Listener{ 0, nullptr, std::move(handler) });
-                if (limit)
-                {
-                        detail::service("events.limit", { name, limit->perSecond, Value(limit->burst), (bool)limit->onLimited });
-                        detail::limit(0, name, *limit);
-                }
+                detail::eventLimit(name, limit);
                 return [name, id] { return detail::unlisten(1, true, name, id); };
         }
 
@@ -748,7 +751,8 @@ namespace engine
 
         inline std::optional<std::string> readResourceFile(std::string_view path)
         {
-                int32_t size = detail::ownPath(path) ? __engine_read_file(path.data(), (uint32_t)path.size()) : -1;
+                bool own = !path.empty() && path[0] != '/' && path[0] != '@' && !(path.size() > 1 && path[1] == ':') && path.find("..") == std::string_view::npos;
+                int32_t size = own ? __engine_read_file(path.data(), (uint32_t)path.size()) : -1;
                 if (size < 0)
                 {
                         return detail::missing<std::string>("not-found");
@@ -799,16 +803,12 @@ namespace engine
 
         inline int64_t getTickCount()
         {
-                timespec now{};
-                clock_gettime(CLOCK_MONOTONIC, &now);
-                return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+                return detail::clockMs(CLOCK_MONOTONIC);
         }
 
         inline int64_t nowMs()
         {
-                timespec now{};
-                clock_gettime(CLOCK_REALTIME, &now);
-                return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+                return detail::clockMs(CLOCK_REALTIME);
         }
 
         inline uint32_t hash(std::string_view name)

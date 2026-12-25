@@ -100,21 +100,17 @@ namespace
                 }
         }
 
-        std::pair<uint8_t *, size_t> Memory(wasmtime_caller_t * caller)
+        uint8_t * At(wasmtime_caller_t * caller, uint32_t at, size_t size)
         {
                 wasmtime_extern_t exported;
                 if (!wasmtime_caller_export_get(caller, "memory", 6, &exported) || exported.kind != WASMTIME_EXTERN_MEMORY)
                 {
-                        return { nullptr, 0 };
+                        return nullptr;
                 }
                 wasmtime_context_t * context = wasmtime_caller_context(caller);
-                return { wasmtime_memory_data(context, &exported.of.memory), wasmtime_memory_data_size(context, &exported.of.memory) };
-        }
-
-        uint8_t * At(wasmtime_caller_t * caller, uint32_t at, size_t size)
-        {
-                auto [base, total] = Memory(caller);
-                return base && (size_t)at <= total && size <= total - at ? base + at : nullptr;
+                uint8_t * base = wasmtime_memory_data(context, &exported.of.memory);
+                size_t total = wasmtime_memory_data_size(context, &exported.of.memory);
+                return (size_t)at <= total && size <= total - at ? base + at : nullptr;
         }
 
         bool Read(wasmtime_caller_t * caller, const wasmtime_val_t & at, const wasmtime_val_t & size, uint32_t most, std::string & out)
@@ -971,45 +967,66 @@ void WasmModule::Free(uint32_t at, size_t size)
         }
 }
 
+namespace
+{
+        struct Entered
+        {
+                WasmModule & module;
+                bool outer;
+
+                Entered(WasmModule & into, bool start) : module(into), outer(into.runtime->calls == 0)
+                {
+                        WasmScriptRuntime & owner = *module.runtime;
+                        if (outer)
+                        {
+                                owner.budgetMs = start || g_host->ResourceQuotaLeft(owner.resource) == INT64_MAX ? owner.info.startMs : owner.info.callMs;
+                                owner.deadline = Clock() + (int64_t)owner.budgetMs * 1000000;
+                        }
+                        if (module.depth == 0)
+                        {
+                                module.limit = owner.Spare(&module);
+                                Limit(module.store, module.limit);
+                        }
+                        owner.calls++;
+                        module.depth++;
+                }
+
+                ~Entered()
+                {
+                        module.depth--;
+                        module.runtime->calls--;
+                        if (outer)
+                        {
+                                module.runtime->deadline = INT64_MAX;
+                        }
+                }
+        };
+}
 
 bool WasmModule::Call(const wasmtime_func_t & function, const wasmtime_val_t * args, size_t count, wasmtime_val_t * results, size_t resultCount, const char * what, bool start)
 {
-        WasmScriptRuntime & owner = *runtime;
-        if (faulted || gone || owner.condemned || waiting)
+        if (faulted || gone || runtime->condemned || waiting)
         {
                 return false;
         }
-        bool outer = owner.calls == 0;
-        if (outer)
-        {
-                owner.budgetMs = start || g_host->ResourceQuotaLeft(owner.resource) == INT64_MAX ? owner.info.startMs : owner.info.callMs;
-                owner.deadline = Clock() + (int64_t)owner.budgetMs * 1000000;
-        }
-        if (depth == 0)
-        {
-                limit = owner.Spare(this);
-                Limit(store, limit);
-        }
-        owner.calls++;
-        depth++;
-        bool outerPausable = std::exchange(pausable, !start && depth == 1 && resultCount == 0);
-        bool mayPause = pausable;
         wasm_trap_t * trap = nullptr;
         wasmtime_error_t * failed = nullptr;
-        if (mayPause)
+        wasmtime_call_future_t * future = nullptr;
+        bool mayPause = false;
+        bool done = false;
         {
-                waitingArgs.assign(args, args + count);
-                waitingTrap = nullptr;
-                waitingFailed = nullptr;
-        }
-        wasmtime_call_future_t * future = wasmtime_func_call_async(wasmtime_store_context(store), &function, mayPause ? waitingArgs.data() : args, count, results, resultCount, mayPause ? &waitingTrap : &trap, mayPause ? &waitingFailed : &failed);
-        bool done = wasmtime_call_future_poll(future);
-        pausable = outerPausable;
-        depth--;
-        owner.calls--;
-        if (outer)
-        {
-                owner.deadline = INT64_MAX;
+                Entered entered(*this, start);
+                bool outerPausable = std::exchange(pausable, !start && depth == 1 && resultCount == 0);
+                mayPause = pausable;
+                if (mayPause)
+                {
+                        waitingArgs.assign(args, args + count);
+                        waitingTrap = nullptr;
+                        waitingFailed = nullptr;
+                }
+                future = wasmtime_func_call_async(wasmtime_store_context(store), &function, mayPause ? waitingArgs.data() : args, count, results, resultCount, mayPause ? &waitingTrap : &trap, mayPause ? &waitingFailed : &failed);
+                done = wasmtime_call_future_poll(future);
+                pausable = outerPausable;
         }
         if (!done)
         {
@@ -1023,25 +1040,12 @@ bool WasmModule::Call(const wasmtime_func_t & function, const wasmtime_val_t * a
 
 bool WasmModule::Resume()
 {
-        WasmScriptRuntime & owner = *runtime;
-        bool outer = owner.calls == 0;
-        if (outer)
+        bool done = false;
         {
-                owner.budgetMs = owner.info.callMs;
-                owner.deadline = Clock() + (int64_t)owner.budgetMs * 1000000;
-        }
-        limit = owner.Spare(this);
-        Limit(store, limit);
-        owner.calls++;
-        depth++;
-        pausable = true;
-        bool done = wasmtime_call_future_poll(waiting);
-        pausable = false;
-        depth--;
-        owner.calls--;
-        if (outer)
-        {
-                owner.deadline = INT64_MAX;
+                Entered entered(*this, false);
+                pausable = true;
+                done = wasmtime_call_future_poll(waiting);
+                pausable = false;
         }
         if (!done)
         {
@@ -1410,7 +1414,7 @@ bool WasmScriptRuntime::Finish()
                         }
                         wasmFile = compiledStem + ".wasm";
                         folder = blood ? bloodCache : cache;
-                        if (!(blood ? BloodIsCurrent(wasmFile, bloodSdk) : WasmIsCurrent(wasmFile, sdk)))
+                        if (!WasmIsCurrent(wasmFile, blood ? bloodSdk : sdk, blood))
                         {
                                 Trace(SCRIPT_LEVEL_INFO, "Compiling " + file);
                                 std::string log;

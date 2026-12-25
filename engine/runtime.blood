@@ -119,24 +119,29 @@ pub struct Sdk {
         commands: Vec<Command> = []
 }
 
+priv fn take_sdk() -> Sdk needs { Host } {
+        std.hot.box_take<Sdk>(Host.kept(0))
+}
+
+priv fn put_sdk(move s: Sdk) needs { Host } {
+        std.hot.box_put<Sdk>(Host.kept(0), move s)
+}
+
 pub fn get_resource_name() -> str needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
+        let s = take_sdk()
+        defer { put_sdk(move s) }
         s.resource.clone()
 }
 
 pub fn now() -> u64 needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
+        let s = take_sdk()
+        defer { put_sdk(move s) }
         s.now
 }
 
 pub fn get_invoking_resource() -> str needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
+        let s = take_sdk()
+        defer { put_sdk(move s) }
         s.caller.clone()
 }
 
@@ -148,9 +153,8 @@ pub fn listen(channel: i32, raw: bool, name: str, move hearing: Hearing) -> u64 
         let id = next_id()
         let seen = false
         {
-                let h = Host.kept(0)
-                let s = std.hot.box_take<Sdk>(h)
-                defer { std.hot.box_put<Sdk>(h, move s) }
+                let s = take_sdk()
+                defer { put_sdk(move s) }
                 for other in s.listeners {
                         if same_key(other, channel, raw, name) {
                                 seen = true
@@ -168,9 +172,8 @@ pub fn unlisten(id: u64) -> bool needs { Host } {
         let found: Option<(i32, bool, str)> = .None
         let still = false
         {
-                let h = Host.kept(0)
-                let s = std.hot.box_take<Sdk>(h)
-                defer { std.hot.box_put<Sdk>(h, move s) }
+                let s = take_sdk()
+                defer { put_sdk(move s) }
                 for l in s.listeners {
                         if l.id == id {
                                 found = .Some((l.channel, l.raw, l.name.clone()))
@@ -199,9 +202,8 @@ pub fn heard(name: str) -> str needs { Host } {
 pub fn schedule(ms: u64, repeats: bool, move due: Due) -> u64 needs { Host } {
         let id = next_id()
         {
-                let h = Host.kept(0)
-                let s = std.hot.box_take<Sdk>(h)
-                defer { std.hot.box_put<Sdk>(h, move s) }
+                let s = take_sdk()
+                defer { put_sdk(move s) }
                 let at = s.now + ms
                 let turn = s.turn
                 s.timers.push(Timer { id, at, ms, repeats, turn, due: move due })
@@ -210,9 +212,8 @@ pub fn schedule(ms: u64, repeats: bool, move due: Due) -> u64 needs { Host } {
 }
 
 pub fn clear_timer(id: u64) -> bool needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
+        let s = take_sdk()
+        defer { put_sdk(move s) }
         let before = s.timers.len()
         s.timers.retain { t => t.id != id }
         s.timers.len() != before
@@ -228,17 +229,15 @@ pub fn set_interval(ms: u64) -> u64 needs { Host } {
 
 pub fn on_tick() -> u64 needs { Host } {
         let id = next_id()
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
+        let s = take_sdk()
+        defer { put_sdk(move s) }
         s.ticks.push(id)
         id
 }
 
 pub fn off_tick(id: u64) -> bool needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
+        let s = take_sdk()
+        defer { put_sdk(move s) }
         let before = s.ticks.len()
         s.ticks.retain { t => t != id }
         s.ticks.len() != before
@@ -247,9 +246,8 @@ pub fn off_tick(id: u64) -> bool needs { Host } {
 pub fn hear(name: str) needs { Host } {
         let first = true
         {
-                let h = Host.kept(0)
-                let s = std.hot.box_take<Sdk>(h)
-                defer { std.hot.box_put<Sdk>(h, move s) }
+                let s = take_sdk()
+                defer { put_sdk(move s) }
                 for heard in s.hearing {
                         if heard == name {
                                 first = false
@@ -267,18 +265,16 @@ pub fn hear(name: str) needs { Host } {
 pub fn wait_on(host: i64, move kind: Pending) -> u64 needs { Host } {
         let id = next_id()
         {
-                let h = Host.kept(0)
-                let s = std.hot.box_take<Sdk>(h)
-                defer { std.hot.box_put<Sdk>(h, move s) }
+                let s = take_sdk()
+                defer { put_sdk(move s) }
                 s.waits.push(Wait { host, kind: move kind, event: id })
         }
         id
 }
 
 priv fn claim(host: i64, kind: Pending) -> Option<u64> needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
+        let s = take_sdk()
+        defer { put_sdk(move s) }
         let at: u64 = s.waits.len()
         for i in 0..s.waits.len() {
                 if s.waits[i].host == host && s.waits[i].kind == kind {
@@ -294,9 +290,8 @@ priv fn claim(host: i64, kind: Pending) -> Option<u64> needs { Host } {
 }
 
 priv fn waiting(kind: Pending) -> Vec<Value> needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
+        let s = take_sdk()
+        defer { put_sdk(move s) }
         let ids = Vec.new<Value>()
         for w in s.waits {
                 if w.kind == kind {
@@ -324,9 +319,8 @@ pub fn make_ref(tag: str) -> Value needs { Host } {
         let own = token()
         let resource = ""
         {
-                let h = Host.kept(0)
-                let s = std.hot.box_take<Sdk>(h)
-                defer { std.hot.box_put<Sdk>(h, move s) }
+                let s = take_sdk()
+                defer { put_sdk(move s) }
                 let until = s.now + 10000
                 s.refs.push(OwnRef { token: own.clone(), tag: tag.clone(), count: 0, until })
                 resource = s.resource.clone()
@@ -372,10 +366,9 @@ pub fn Ref.call(r: Ref, args: [Value]) -> Option<Value> needs { Host } {
 pub fn Ref.release(move r: Ref) needs { Host } {
         let Ref { reference } = move r
         if foreign(reference).2 {
-                let h = Host.kept(0)
-                let s = std.hot.box_take<Sdk>(h)
+                let s = take_sdk()
                 s.released.push(move reference)
-                std.hot.box_put<Sdk>(h, move s)
+                put_sdk(move s)
         }
 }
 
@@ -388,36 +381,32 @@ pub fn call_ref(v: Value, args: [Value]) -> Option<Value> needs { Host } {
 }
 
 pub fn answer(value: Value) needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
+        let s = take_sdk()
+        defer { put_sdk(move s) }
         s.answer = .Some(value.clone())
 }
 
 pub fn answer_later() -> u64 needs { Host } {
         let id = next_id()
         {
-                let h = Host.kept(0)
-                let s = std.hot.box_take<Sdk>(h)
-                defer { std.hot.box_put<Sdk>(h, move s) }
+                let s = take_sdk()
+                defer { put_sdk(move s) }
                 s.later = .Some(id)
         }
         id
 }
 
 priv fn take_answer() -> (Option<Value>, Option<u64>) needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
+        let s = take_sdk()
+        defer { put_sdk(move s) }
         let given = std.mem.replace(mut s.answer, .None)
         let later = std.mem.replace(mut s.later, .None)
         (move given, move later)
 }
 
 priv fn promise_take(id: u64) -> Option<Promise> needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
+        let s = take_sdk()
+        defer { put_sdk(move s) }
         let found: Option<Promise> = .None
         for p in s.promises {
                 if p.id == id {
@@ -429,9 +418,8 @@ priv fn promise_take(id: u64) -> Option<Promise> needs { Host } {
 }
 
 priv fn promise_put(id: u64, move promise: Promise) needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
+        let s = take_sdk()
+        defer { put_sdk(move s) }
         s.promises.push(Promised { id, promise: move promise })
 }
 
@@ -524,9 +512,8 @@ priv fn bag_target(bag: str, prefix: str) -> Option<i64> {
 }
 
 priv fn rpc_raw(name: str) -> Option<bool> needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
+        let s = take_sdk()
+        defer { put_sdk(move s) }
         for r in s.rpcs {
                 if r.0 == name {
                         return .Some(r.1)
@@ -536,9 +523,8 @@ priv fn rpc_raw(name: str) -> Option<bool> needs { Host } {
 }
 
 pub fn cancel_event() needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
+        let s = take_sdk()
+        defer { put_sdk(move s) }
         s.cancelled = true
         let _ = Host.cancel()
 }
@@ -569,9 +555,8 @@ priv fn hand<R: std.Storable + ?Discard>(move events: Vec<Event>, f: (mut R, Eve
                 if !first {
                         let cancelled = false
                         {
-                                let h = Host.kept(0)
-                                let s = std.hot.box_take<Sdk>(h)
-                                defer { std.hot.box_put<Sdk>(h, move s) }
+                                let s = take_sdk()
+                                defer { put_sdk(move s) }
                                 cancelled = s.cancelled
                         }
                         if cancelled {
@@ -626,9 +611,8 @@ priv fn collect(channel: i32, name: str, payload: [u8], source: i32, raw: bool) 
                         let limited_name = message[2].as_text()
                         let limited = false
                         {
-                                let h = Host.kept(0)
-                                let s = std.hot.box_take<Sdk>(h)
-                                defer { std.hot.box_put<Sdk>(h, move s) }
+                                let s = take_sdk()
+                                defer { put_sdk(move s) }
                                 for l in s.limited {
                                         if l.0 == call && l.1 == limited_name {
                                                 limited = true
@@ -684,9 +668,8 @@ priv fn collect(channel: i32, name: str, payload: [u8], source: i32, raw: bool) 
                 let event_name = if std.text.starts_with(name, "@") { name[1..].clone() } else { name.clone() }
                 let hearers = Vec.new<(u64, Hearing)>()
                 {
-                        let h = Host.kept(0)
-                        let s = std.hot.box_take<Sdk>(h)
-                        defer { std.hot.box_put<Sdk>(h, move s) }
+                        let s = take_sdk()
+                        defer { put_sdk(move s) }
                         s.cancelled = false
                         for l in s.listeners {
                                 if same_key(l, channel, raw, name) {
@@ -797,9 +780,8 @@ priv fn collect(channel: i32, name: str, payload: [u8], source: i32, raw: bool) 
                                 .Waiting => {
                                         let _ = unlisten(id)
                                         {
-                                                let h = Host.kept(0)
-                                                let s = std.hot.box_take<Sdk>(h)
-                                                defer { std.hot.box_put<Sdk>(h, move s) }
+                                                let s = take_sdk()
+                                                defer { put_sdk(move s) }
                                                 s.timers.retain { t => !(t.due is .Expire { wait: w } && w == id) }
                                         }
                                         events.push(.Waited { id, args: .Some(args.clone()) })
@@ -816,16 +798,14 @@ pub fn run_event<R: std.Storable + ?Discard>(channel: i32, name: [u8], payload: 
 }
 
 priv fn swap_caller(caller: str) -> str needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
+        let s = take_sdk()
+        defer { put_sdk(move s) }
         std.mem.replace(mut s.caller, caller.clone())
 }
 
 priv fn ref_tag(own: str, change: i64) -> Option<str> needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
+        let s = take_sdk()
+        defer { put_sdk(move s) }
         let found: Option<str> = .None
         let gone = false
         let now = s.now
@@ -845,9 +825,8 @@ priv fn ref_tag(own: str, change: i64) -> Option<str> needs { Host } {
 }
 
 priv fn exported(name: str) -> bool needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
+        let s = take_sdk()
+        defer { put_sdk(move s) }
         let found = false
         for e in s.exports {
                 if e == name {
@@ -865,19 +844,24 @@ priv fn number_after(text: str, prefix: str) -> u64 {
         std.text.parse_u64(text[prefix.len()..]) ?? 0
 }
 
-priv fn user_call<R: std.Storable + ?Discard>(move e: Event, f: (mut R, Event) -> () from { f }) -> i32 needs { Host } {
+priv fn run_user<R: std.Storable + ?Discard>(e: Event, f: (mut R, Event) -> () from { f }) -> Option<(Option<Value>, Option<u64>)> needs { Host } {
         let handle = Host.kept(1)
-        let .Some(state) = std.hot.try_box_take<R>(handle) else {
+        let .Some(state) = std.hot.try_box_take<R>(handle) else { return Option.None }
+        let _ = take_answer()
+        f(mut state, e)
+        std.hot.box_put<R>(handle, move state)
+        .Some(take_answer())
+}
+
+priv fn user_call<R: std.Storable + ?Discard>(move e: Event, f: (mut R, Event) -> () from { f }) -> i32 needs { Host } {
+        let .Some(done) = run_user<R>(e, f) else {
                 let pid = next_id()
                 let promise = export_promise(pid)
                 let _ = schedule(0, false, .Queued { target: .Promise { id: pid }, event: move e, caller: get_invoking_resource() })
                 reply_value(promise)
                 return 1
         }
-        let _ = take_answer()
-        f(mut state, e)
-        std.hot.box_put<R>(handle, move state)
-        let (given, later) = take_answer()
+        let (given, later) = move done
         if later is .Some(pid) {
                 reply_value(export_promise(pid))
         } else {
@@ -939,9 +923,8 @@ pub fn run_call<R: std.Storable + ?Discard>(name_bytes: [u8], payload: [u8], cal
 }
 
 priv fn drop_job(process: bool, host: i32) needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
+        let s = take_sdk()
+        defer { put_sdk(move s) }
         if process {
                 s.processes.retain { j => j.0 != host }
         } else {
@@ -951,9 +934,8 @@ priv fn drop_job(process: bool, host: i32) needs { Host } {
 
 pub fn add_job(process: bool, host: i32) -> u64 needs { Host } {
         let id = next_id()
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
+        let s = take_sdk()
+        defer { put_sdk(move s) }
         if process {
                 s.processes.push((host, id))
         } else {
@@ -1004,9 +986,8 @@ pub fn run_tick<R: std.Storable + ?Discard>(now_signed: i64, f: (mut R, Event) -
         let workers = Vec.new<(i32, u64)>()
         let processes = Vec.new<(i32, u64)>()
         {
-                let h = Host.kept(0)
-                let s = std.hot.box_take<Sdk>(h)
-                defer { std.hot.box_put<Sdk>(h, move s) }
+                let s = take_sdk()
+                defer { put_sdk(move s) }
                 delta = if s.last_tick > 0 { now - s.last_tick } else { 0 }
                 s.last_tick = now
                 s.now = now
@@ -1056,17 +1037,14 @@ pub fn run_tick<R: std.Storable + ?Discard>(now_signed: i64, f: (mut R, Event) -
         hand<R>(move events, f)
         for q in move queued {
                 let (target, e, caller) = move q
-                let handle = Host.kept(1)
-                let .Some(state) = std.hot.try_box_take<R>(handle) else {
+                let outer = swap_caller(caller)
+                let result = run_user<R>(e, f)
+                let _ = swap_caller(outer)
+                let .Some(done) = move result else {
                         let _ = schedule(0, false, .Queued { target: move target, event: move e, caller: caller.clone() })
                         continue
                 }
-                let outer = swap_caller(caller)
-                let _ = take_answer()
-                f(mut state, e)
-                std.hot.box_put<R>(handle, move state)
-                let _ = swap_caller(outer)
-                let (given, later) = take_answer()
+                let (given, later) = move done
                 if later is .Some(pid) {
                         promise_put(pid, .Forward { target: move target })
                 } else {
@@ -1120,9 +1098,8 @@ pub fn await(id: u64, timeout_ms: u64) -> Option<Event> needs { Host } {
                 let workers = Vec.new<(i32, u64)>()
                 let processes = Vec.new<(i32, u64)>()
                 {
-                        let h = Host.kept(0)
-                        let s = std.hot.box_take<Sdk>(h)
-                        defer { std.hot.box_put<Sdk>(h, move s) }
+                        let s = take_sdk()
+                        defer { put_sdk(move s) }
                         for t in s.timers {
                                 if t.due is .Later { event } && event_id(event) == .Some(id) {
                                         found = .Some(event.clone())
@@ -1132,14 +1109,11 @@ pub fn await(id: u64, timeout_ms: u64) -> Option<Event> needs { Host } {
                         workers = s.workers.clone()
                         processes = s.processes.clone()
                 }
-                for e in move jobs_done(workers, processes) {
-                        if event_id(e) == .Some(id) {
-                                found = .Some(move e)
-                        } else {
-                                ready(move e)
-                        }
-                }
+                let incoming = jobs_done(workers, processes)
                 for e in move drain() {
+                        incoming.push(move e)
+                }
+                for e in move incoming {
                         if event_id(e) == .Some(id) {
                                 found = .Some(move e)
                         } else {
@@ -1157,8 +1131,7 @@ pub fn await(id: u64, timeout_ms: u64) -> Option<Event> needs { Host } {
 }
 
 pub fn run_handlers() -> i32 needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
+        let s = take_sdk()
+        defer { put_sdk(move s) }
         (s.ticks.len() + s.timers.len() + s.exports.len() + s.rpcs.len() + s.listeners.len()).to_i32()
 }

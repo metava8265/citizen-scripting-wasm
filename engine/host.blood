@@ -68,17 +68,15 @@ priv fn flag(b: bool) -> i32 {
 }
 
 pub fn set_error(code: str) -> bool needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
+        let s = take_sdk()
+        defer { put_sdk(move s) }
         s.last_error = .Some(code.clone())
         false
 }
 
 pub fn succeed() needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
+        let s = take_sdk()
+        defer { put_sdk(move s) }
         s.last_error = .None
 }
 
@@ -96,17 +94,15 @@ pub fn sent(b: bool) -> bool needs { Host } {
 }
 
 pub fn next_id() -> u64 needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
+        let s = take_sdk()
+        defer { put_sdk(move s) }
         s.last_id = s.last_id + 1
         s.last_id
 }
 
 pub fn get_last_error() -> Option<str> needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
+        let s = take_sdk()
+        defer { put_sdk(move s) }
         s.last_error.clone()
 }
 

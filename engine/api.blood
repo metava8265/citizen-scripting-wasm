@@ -59,9 +59,8 @@ priv fn send_to(resource: str, name: str, payload: [u8], raw: bool) -> bool need
 }
 
 priv fn add_limited(call: bool, name: str, notify: bool) needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
+        let s = take_sdk()
+        defer { put_sdk(move s) }
         s.limited.retain { l => !(l.0 == call && l.1 == name) }
         if notify {
                 s.limited.push((call, name.clone()))
@@ -201,9 +200,8 @@ priv fn register_rpc(name: str, raw: bool, limit: Option<RateLimit>) -> bool nee
                 return set_error("exists")
         }
         {
-                let h = Host.kept(0)
-                let s = std.hot.box_take<Sdk>(h)
-                defer { std.hot.box_put<Sdk>(h, move s) }
+                let s = take_sdk()
+                defer { put_sdk(move s) }
                 s.rpcs.push((name.clone(), raw))
         }
         if limit is .Some(l) {
@@ -225,9 +223,8 @@ pub fn off_call(name: str) -> bool needs { Host } {
         let removed = ask_service("rpc.unregister", [.Text(name.clone())]) ?? .Nil
         let dropped = false
         {
-                let h = Host.kept(0)
-                let s = std.hot.box_take<Sdk>(h)
-                defer { std.hot.box_put<Sdk>(h, move s) }
+                let s = take_sdk()
+                defer { put_sdk(move s) }
                 s.limited.retain { l => !(l.0 && l.1 == name) }
                 let before = s.rpcs.len()
                 s.rpcs.retain { r => r.0 != name }
@@ -269,9 +266,8 @@ pub fn call(name: str, args: [Value], timeout_ms: Option<u64>) -> u64 needs { Ho
 }
 
 priv fn log_level() -> u64 needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
+        let s = take_sdk()
+        defer { put_sdk(move s) }
         s.log_level
 }
 
@@ -313,10 +309,9 @@ const LEVELS: [str; 5] = ["debug", "info", "warn", "error", "off"]
 pub fn set_log_level(name: str) -> bool needs { Host } {
         for i in 0..5 {
                 if LEVELS[i] == name {
-                        let h = Host.kept(0)
-                        let s = std.hot.box_take<Sdk>(h)
+                        let s = take_sdk()
                         s.log_level = i
-                        std.hot.box_put<Sdk>(h, move s)
+                        put_sdk(move s)
                         return true
                 }
         }
@@ -1038,9 +1033,8 @@ pub fn register_command(name: str, help: str) -> Option<u64> needs { Host } {
         let key = std.text.lower(std.text.from_utf8_lossy(bytes[start..]))
         let existing: Option<u64> = .None
         {
-                let h = Host.kept(0)
-                let s = std.hot.box_take<Sdk>(h)
-                defer { std.hot.box_put<Sdk>(h, move s) }
+                let s = take_sdk()
+                defer { put_sdk(move s) }
                 for c in s.commands {
                         if c.key == key {
                                 existing = .Some(c.listener)
@@ -1057,9 +1051,8 @@ pub fn register_command(name: str, help: str) -> Option<u64> needs { Host } {
         }
         let id = next_id()
         {
-                let h = Host.kept(0)
-                let s = std.hot.box_take<Sdk>(h)
-                defer { std.hot.box_put<Sdk>(h, move s) }
+                let s = take_sdk()
+                defer { put_sdk(move s) }
                 let added = false
                 for c in mut s.commands {
                         if c.key == key {
@@ -1077,9 +1070,8 @@ pub fn register_command(name: str, help: str) -> Option<u64> needs { Host } {
 pub fn unregister_command(id: u64) -> bool needs { Host } {
         let dropped: Option<(str, u64, bool)> = .None
         {
-                let h = Host.kept(0)
-                let s = std.hot.box_take<Sdk>(h)
-                defer { std.hot.box_put<Sdk>(h, move s) }
+                let s = take_sdk()
+                defer { put_sdk(move s) }
                 for c in mut s.commands {
                         let before = c.ids.len()
                         c.ids.retain { i => i != id }
@@ -1108,9 +1100,8 @@ pub fn execute_command(source: Option<i32>, line: str) -> str needs { Host } {
 }
 
 pub fn add_export(name: str) needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
+        let s = take_sdk()
+        defer { put_sdk(move s) }
         s.exports.retain { e => e != name }
         s.exports.push(name.clone())
 }

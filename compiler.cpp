@@ -193,86 +193,6 @@ namespace
                 std::string cwd;
         };
 
-        bool EnterSandbox(const Sandbox & sandbox, std::string & error)
-        {
-                int abi = LandlockAbi();
-                if (abi < 1)
-                {
-                        error = "the kernel has no Landlock (Linux 5.13 or later), so C++ and Blood files can't be compiled in their sandbox";
-                        return false;
-                }
-                uint64_t fileAccess = LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_READ_FILE;
-                if (abi >= 3)
-                {
-                        fileAccess |= LANDLOCK_ACCESS_FS_TRUNCATE;
-                }
-                if (abi >= 5)
-                {
-                        fileAccess |= LANDLOCK_ACCESS_FS_IOCTL_DEV;
-                }
-                uint64_t fullAccess = fileAccess | LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_REMOVE_DIR | LANDLOCK_ACCESS_FS_REMOVE_FILE | LANDLOCK_ACCESS_FS_MAKE_CHAR | LANDLOCK_ACCESS_FS_MAKE_DIR | LANDLOCK_ACCESS_FS_MAKE_REG | LANDLOCK_ACCESS_FS_MAKE_SOCK | LANDLOCK_ACCESS_FS_MAKE_FIFO | LANDLOCK_ACCESS_FS_MAKE_BLOCK | LANDLOCK_ACCESS_FS_MAKE_SYM;
-                if (abi >= 2)
-                {
-                        fullAccess |= LANDLOCK_ACCESS_FS_REFER;
-                }
-                uint64_t readAccess = LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
-                landlock_ruleset_attr attributes{};
-                attributes.handled_access_fs = fullAccess;
-                int ruleset = (int)syscall(SYS_landlock_create_ruleset, &attributes, sizeof(attributes), 0);
-                if (ruleset < 0)
-                {
-                        error = std::string("the compile sandbox couldn't be made: ") + strerror(errno);
-                        return false;
-                }
-                auto allow = [&](const std::string & path, uint64_t access)
-                {
-                        if (path.empty())
-                        {
-                                return true;
-                        }
-                        int fd = open(path.c_str(), O_PATH | O_CLOEXEC);
-                        if (fd < 0)
-                        {
-                                return errno == ENOENT;
-                        }
-                        struct stat status;
-                        if (fstat(fd, &status) == 0 && !S_ISDIR(status.st_mode))
-                        {
-                                access &= fileAccess;
-                        }
-                        landlock_path_beneath_attr rule{};
-                        rule.allowed_access = access;
-                        rule.parent_fd = fd;
-                        bool added = syscall(SYS_landlock_add_rule, ruleset, LANDLOCK_RULE_PATH_BENEATH, &rule, 0) == 0;
-                        if (!added)
-                        {
-                                error = "the compile sandbox couldn't allow " + path + ": " + strerror(errno);
-                        }
-                        close(fd);
-                        return added;
-                };
-                bool allowed = allow("/dev/null", fileAccess & ~LANDLOCK_ACCESS_FS_EXECUTE);
-                for (const char * path : { "/usr", "/lib", "/lib64", "/bin", "/etc/ld.so.cache" })
-                {
-                        allowed = allowed && allow(path, readAccess);
-                }
-                for (const std::string & path : sandbox.read)
-                {
-                        allowed = allowed && allow(path, readAccess);
-                }
-                for (const std::string & path : sandbox.write)
-                {
-                        allowed = allowed && allow(path, fullAccess);
-                }
-                if (allowed && (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 || syscall(SYS_landlock_restrict_self, ruleset, 0) != 0))
-                {
-                        error = std::string("the compile sandbox couldn't be entered: ") + strerror(errno);
-                        allowed = false;
-                }
-                close(ruleset);
-                return allowed;
-        }
-
         ProcessResult RunSandboxed(const std::vector<std::string> & args, const Sandbox & sandbox, int timeoutMs)
         {
                 SpawnOptions options;
@@ -281,7 +201,82 @@ namespace
                 options.cwd = sandbox.cwd;
                 options.beforeSpawn = [&sandbox](std::string & error)
                 {
-                        return EnterSandbox(sandbox, error);
+                        int abi = LandlockAbi();
+                        if (abi < 1)
+                        {
+                                error = "the kernel has no Landlock (Linux 5.13 or later), so C++ and Blood files can't be compiled in their sandbox";
+                                return false;
+                        }
+                        uint64_t fileAccess = LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_READ_FILE;
+                        if (abi >= 3)
+                        {
+                                fileAccess |= LANDLOCK_ACCESS_FS_TRUNCATE;
+                        }
+                        if (abi >= 5)
+                        {
+                                fileAccess |= LANDLOCK_ACCESS_FS_IOCTL_DEV;
+                        }
+                        uint64_t fullAccess = fileAccess | LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_REMOVE_DIR | LANDLOCK_ACCESS_FS_REMOVE_FILE | LANDLOCK_ACCESS_FS_MAKE_CHAR | LANDLOCK_ACCESS_FS_MAKE_DIR | LANDLOCK_ACCESS_FS_MAKE_REG | LANDLOCK_ACCESS_FS_MAKE_SOCK | LANDLOCK_ACCESS_FS_MAKE_FIFO | LANDLOCK_ACCESS_FS_MAKE_BLOCK | LANDLOCK_ACCESS_FS_MAKE_SYM;
+                        if (abi >= 2)
+                        {
+                                fullAccess |= LANDLOCK_ACCESS_FS_REFER;
+                        }
+                        uint64_t readAccess = LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
+                        landlock_ruleset_attr attributes{};
+                        attributes.handled_access_fs = fullAccess;
+                        int ruleset = (int)syscall(SYS_landlock_create_ruleset, &attributes, sizeof(attributes), 0);
+                        if (ruleset < 0)
+                        {
+                                error = std::string("the compile sandbox couldn't be made: ") + strerror(errno);
+                                return false;
+                        }
+                        auto allow = [&](const std::string & path, uint64_t access)
+                        {
+                                if (path.empty())
+                                {
+                                        return true;
+                                }
+                                int fd = open(path.c_str(), O_PATH | O_CLOEXEC);
+                                if (fd < 0)
+                                {
+                                        return errno == ENOENT;
+                                }
+                                struct stat status;
+                                if (fstat(fd, &status) == 0 && !S_ISDIR(status.st_mode))
+                                {
+                                        access &= fileAccess;
+                                }
+                                landlock_path_beneath_attr rule{};
+                                rule.allowed_access = access;
+                                rule.parent_fd = fd;
+                                bool added = syscall(SYS_landlock_add_rule, ruleset, LANDLOCK_RULE_PATH_BENEATH, &rule, 0) == 0;
+                                if (!added)
+                                {
+                                        error = "the compile sandbox couldn't allow " + path + ": " + strerror(errno);
+                                }
+                                close(fd);
+                                return added;
+                        };
+                        bool allowed = allow("/dev/null", fileAccess & ~LANDLOCK_ACCESS_FS_EXECUTE);
+                        for (const char * path : { "/usr", "/lib", "/lib64", "/bin", "/etc/ld.so.cache" })
+                        {
+                                allowed = allowed && allow(path, readAccess);
+                        }
+                        for (const std::string & path : sandbox.read)
+                        {
+                                allowed = allowed && allow(path, readAccess);
+                        }
+                        for (const std::string & path : sandbox.write)
+                        {
+                                allowed = allowed && allow(path, fullAccess);
+                        }
+                        if (allowed && (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 || syscall(SYS_landlock_restrict_self, ruleset, 0) != 0))
+                        {
+                                error = std::string("the compile sandbox couldn't be entered: ") + strerror(errno);
+                                allowed = false;
+                        }
+                        close(ruleset);
+                        return allowed;
                 };
                 ProcessResult result;
                 std::thread([&]
@@ -297,6 +292,37 @@ namespace
                 std::string version;
         };
 
+        std::vector<std::string> Roots(const char * variable, const char * folder)
+        {
+                const char * own = getenv(variable);
+                const char * home = getenv("HOME");
+                std::vector<std::string> out;
+                for (const std::string & candidate : { std::string(own && *own ? own : ""), home && *home ? std::string(home) + "/" + folder : std::string(), std::string("/opt/") + folder })
+                {
+                        std::string root = candidate.empty() ? std::string() : RealPath(candidate);
+                        if (!root.empty())
+                        {
+                                out.push_back(root);
+                        }
+                }
+                return out;
+        }
+
+        std::string SdkKey(const std::string & sdk, const std::vector<std::string> & flags)
+        {
+                std::string key;
+                std::error_code error;
+                for (const auto & entry : std::filesystem::directory_iterator(sdk, error))
+                {
+                        key += entry.path().filename().string() + '\0' + std::to_string(ModifiedNs(entry.path().string())) + '\0';
+                }
+                for (const std::string & part : flags)
+                {
+                        key += '\0' + part;
+                }
+                return key;
+        }
+
         Toolchain FindToolchain()
         {
                 static Toolchain found;
@@ -307,13 +333,10 @@ namespace
                         return found;
                 }
                 retry = now + std::chrono::seconds(30);
-                const char * own = getenv("WASI_SDK_PATH");
-                const char * home = getenv("HOME");
-                for (const std::string & candidate : { std::string(own && *own ? own : ""), home && *home ? std::string(home) + "/wasi-sdk" : std::string(), std::string("/opt/wasi-sdk") })
+                for (const std::string & root : Roots("WASI_SDK_PATH", "wasi-sdk"))
                 {
-                        std::string root = candidate.empty() ? std::string() : RealPath(candidate);
                         std::string version;
-                        if (!root.empty() && access((root + "/bin/clang++").c_str(), X_OK) == 0 && ReadText(root + "/VERSION", version))
+                        if (access((root + "/bin/clang++").c_str(), X_OK) == 0 && ReadText(root + "/VERSION", version))
                         {
                                 found = { root, version };
                                 break;
@@ -342,21 +365,10 @@ namespace
         std::string Stamp(const std::string & sdk)
         {
                 Toolchain toolchain = FindToolchain();
-                std::string key;
-                std::error_code error;
-                for (const auto & entry : std::filesystem::directory_iterator(sdk, error))
-                {
-                        key += entry.path().filename().string() + '\0' + std::to_string(ModifiedNs(entry.path().string())) + '\0';
-                }
-                for (const std::string & part : Cpp(toolchain))
-                {
-                        key += '\0' + part;
-                }
-                for (const std::string & part : LinkFlags())
-                {
-                        key += '\0' + part;
-                }
-                return Fnv(key + '\0' + toolchain.version);
+                std::vector<std::string> flags = Cpp(toolchain);
+                std::vector<std::string> link = LinkFlags();
+                flags.insert(flags.end(), link.begin(), link.end());
+                return Fnv(SdkKey(sdk, flags) + '\0' + toolchain.version);
         }
 
         std::string FindBlood()
@@ -369,12 +381,9 @@ namespace
                         return found;
                 }
                 retry = now + std::chrono::seconds(30);
-                const char * own = getenv("BLOOD_PATH");
-                const char * home = getenv("HOME");
-                for (const std::string & candidate : { std::string(own && *own ? own : ""), home && *home ? std::string(home) + "/blood" : std::string(), std::string("/opt/blood") })
+                for (const std::string & root : Roots("BLOOD_PATH", "blood"))
                 {
-                        std::string root = candidate.empty() ? std::string() : RealPath(candidate);
-                        if (!root.empty() && access((root + "/blood").c_str(), X_OK) == 0 && std::filesystem::is_directory(root + "/std-store"))
+                        if (access((root + "/blood").c_str(), X_OK) == 0 && std::filesystem::is_directory(root + "/std-store"))
                         {
                                 found = root;
                                 break;
@@ -391,34 +400,7 @@ namespace
         std::string BloodStamp(const std::string & sdk)
         {
                 std::string blood = FindBlood();
-                Toolchain toolchain = FindToolchain();
-                std::string key;
-                std::error_code error;
-                for (const auto & entry : std::filesystem::directory_iterator(sdk, error))
-                {
-                        key += entry.path().filename().string() + '\0' + std::to_string(ModifiedNs(entry.path().string())) + '\0';
-                }
-                for (const std::string & part : BloodBuild(blood, ""))
-                {
-                        key += '\0' + part;
-                }
-                return Fnv(key + '\0' + std::to_string(ModifiedNs(blood + "/blood")) + '\0' + toolchain.version);
-        }
-
-        bool Current(const std::string & wasmFile, const std::string & expected)
-        {
-                std::string stamp, rule;
-                std::vector<std::string> deps;
-                if (!ReadText(wasmFile + ".stamp", stamp) || stamp != expected || !ReadText(wasmFile + ".d", rule) || !DependencyRule(rule, deps))
-                {
-                        return false;
-                }
-                int64_t built = ModifiedNs(wasmFile);
-                return built >= 0 && std::all_of(deps.begin(), deps.end(), [&](const std::string & dep)
-                {
-                        int64_t modified = ModifiedNs(dep);
-                        return modified >= 0 && modified <= built;
-                });
+                return Fnv(SdkKey(sdk, BloodBuild(blood, "")) + '\0' + std::to_string(ModifiedNs(blood + "/blood")) + '\0' + FindToolchain().version);
         }
 
         std::string Temporary(std::string & log)
@@ -432,92 +414,11 @@ namespace
                 return pattern;
         }
 
-        bool Overlay(const std::string & path, std::initializer_list<std::string> folders)
-        {
-                std::string yaml = "{ 'version': 0, 'fallthrough': false, 'roots': [";
-                std::unordered_set<std::string> seen;
-                for (const std::string & folder : folders)
-                {
-                        if (folder.empty() || !seen.insert(folder).second)
-                        {
-                                continue;
-                        }
-                        std::string quoted = "'";
-                        for (char c : folder)
-                        {
-                                quoted += c == '\'' ? std::string("''") : std::string(1, c);
-                        }
-                        quoted += "'";
-                        yaml += seen.size() > 1 ? ",\n" : "\n";
-                        yaml += "{ 'type': 'directory-remap', 'name': " + quoted + ", 'external-contents': " + quoted + " }";
-                }
-                yaml += "\n] }\n";
-                return WriteText(path, yaml);
-        }
-
         int Left(std::chrono::steady_clock::time_point deadline)
         {
                 return (int)std::max<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count(), 1);
         }
 
-        std::string Pch(const std::string & sdk, const std::string & cache, const Toolchain & toolchain, std::chrono::steady_clock::time_point deadline, std::string & log)
-        {
-                static std::unordered_set<std::string> failed;
-                std::string pch = cache + "/engine-" + Stamp(sdk) + ".pch";
-                if (access(pch.c_str(), R_OK) == 0)
-                {
-                        return pch;
-                }
-                if (failed.count(pch))
-                {
-                        return {};
-                }
-                std::error_code error;
-                std::filesystem::create_directories(cache, error);
-                for (const auto & entry : std::filesystem::directory_iterator(cache, error))
-                {
-                        std::string name = entry.path().filename().string();
-                        if (name.starts_with("engine-") && name.ends_with(".pch"))
-                        {
-                                std::filesystem::remove(entry.path(), error);
-                        }
-                }
-                std::string temporary = pch + ".tmp-" + std::to_string(getpid());
-                std::vector<std::string> args = Cpp(toolchain);
-                args.insert(args.end(), { "-Wno-unused-command-line-argument", "-ffile-prefix-map=" + sdk + "/=game/cpp/", "-ffile-prefix-map=" + RealPath(sdk) + "/=game/cpp/", "-x", "c++-header", "-I" + sdk, sdk + "/core.h", "-o", temporary });
-                ProcessResult result = RunSandboxed(args, ToolchainSandbox(toolchain, { sdk }, { cache }, cache), Left(deadline));
-                std::string reason;
-                if (ProcessFailed(result, reason) || rename(temporary.c_str(), pch.c_str()) != 0)
-                {
-                        unlink(temporary.c_str());
-                        failed.insert(pch);
-                        log += "The SDK couldn't be precompiled, so C++ files compile without it (" + reason + "):\n" + result.output + "\n";
-                        return {};
-                }
-                return pch;
-        }
-
-        bool ScanDependencies(const std::string & source, const std::string & depFile, const std::string & sdk, const std::string & overlay, const Toolchain & toolchain, const Sandbox & sandbox, std::chrono::steady_clock::time_point deadline, std::vector<std::string> & deps, std::string & log)
-        {
-                std::vector<std::string> args = Cpp(toolchain);
-                args.insert(args.end(), { "-ivfsoverlay", overlay, "-I" + sdk, "-MM", "-MF", depFile, source });
-                ProcessResult result = RunSandboxed(args, sandbox, Left(deadline));
-                std::string reason;
-                if (ProcessFailed(result, reason))
-                {
-                        unlink(depFile.c_str());
-                        log += source + " doesn't compile (" + reason + "):\n" + result.output + "\n";
-                        return false;
-                }
-                std::string data;
-                bool read = ReadText(depFile, data) && DependencyRule(data, deps);
-                unlink(depFile.c_str());
-                if (!read)
-                {
-                        log += source + "'s dependencies couldn't be read\n";
-                }
-                return read;
-        }
 }
 
 int LandlockAbi()
@@ -551,7 +452,25 @@ bool CompileCpp(const std::string & source, const std::string & wasmFile, const 
         }
         std::string overlay = temporary + "/vfs.yaml";
         std::string built = temporary + "/module.wasm";
-        if (!Overlay(overlay, { root, sdk, sdkReal, cache, toolchain.root }))
+        std::string yaml = "{ 'version': 0, 'fallthrough': false, 'roots': [";
+        std::unordered_set<std::string> seen;
+        for (const std::string & remapped : { root, sdk, sdkReal, cache, toolchain.root })
+        {
+                if (remapped.empty() || !seen.insert(remapped).second)
+                {
+                        continue;
+                }
+                std::string quoted = "'";
+                for (char c : remapped)
+                {
+                        quoted += c == '\'' ? std::string("''") : std::string(1, c);
+                }
+                quoted += "'";
+                yaml += seen.size() > 1 ? ",\n" : "\n";
+                yaml += "{ 'type': 'directory-remap', 'name': " + quoted + ", 'external-contents': " + quoted + " }";
+        }
+        yaml += "\n] }\n";
+        if (!WriteText(overlay, yaml))
         {
                 std::filesystem::remove_all(temporary, error);
                 log += "The compiler's file overlay couldn't be written\n";
@@ -564,7 +483,23 @@ bool CompileCpp(const std::string & source, const std::string & wasmFile, const 
         for (size_t i = 0; i < sources.size() && ok; i++)
         {
                 std::vector<std::string> deps;
-                ok = ScanDependencies(sources[i], temporary + "/deps.d", sdk, overlay, toolchain, sandbox, deadline, deps, log);
+                std::string depFile = temporary + "/deps.d";
+                std::vector<std::string> scan = Cpp(toolchain);
+                scan.insert(scan.end(), { "-ivfsoverlay", overlay, "-I" + sdk, "-MM", "-MF", depFile, sources[i] });
+                ProcessResult scanned = RunSandboxed(scan, sandbox, Left(deadline));
+                std::string reason;
+                std::string data;
+                if (ProcessFailed(scanned, reason))
+                {
+                        log += sources[i] + " doesn't compile (" + reason + "):\n" + scanned.output + "\n";
+                        ok = false;
+                }
+                else if (!(ReadText(depFile, data) && DependencyRule(data, deps)))
+                {
+                        log += sources[i] + "'s dependencies couldn't be read\n";
+                        ok = false;
+                }
+                unlink(depFile.c_str());
                 for (const std::string & dep : deps)
                 {
                         std::string real = RealPath(dep);
@@ -594,7 +529,35 @@ bool CompileCpp(const std::string & source, const std::string & wasmFile, const 
         }
         if (ok)
         {
-                std::string pch = Pch(sdk, cache, toolchain, deadline, log);
+                static std::unordered_set<std::string> unbuilt;
+                std::string pch = cache + "/engine-" + Stamp(sdk) + ".pch";
+                if (access(pch.c_str(), R_OK) != 0 && unbuilt.count(pch))
+                {
+                        pch.clear();
+                }
+                else if (access(pch.c_str(), R_OK) != 0)
+                {
+                        for (const auto & entry : std::filesystem::directory_iterator(cache, error))
+                        {
+                                std::string name = entry.path().filename().string();
+                                if (name.starts_with("engine-") && name.ends_with(".pch"))
+                                {
+                                        std::filesystem::remove(entry.path(), error);
+                                }
+                        }
+                        std::string building = pch + ".tmp-" + std::to_string(getpid());
+                        std::vector<std::string> header = Cpp(toolchain);
+                        header.insert(header.end(), { "-Wno-unused-command-line-argument", "-ffile-prefix-map=" + sdk + "/=game/cpp/", "-ffile-prefix-map=" + sdkReal + "/=game/cpp/", "-x", "c++-header", "-I" + sdk, sdk + "/core.h", "-o", building });
+                        ProcessResult made = RunSandboxed(header, ToolchainSandbox(toolchain, { sdk }, { cache }, cache), Left(deadline));
+                        std::string reason;
+                        if (ProcessFailed(made, reason) || rename(building.c_str(), pch.c_str()) != 0)
+                        {
+                                unlink(building.c_str());
+                                unbuilt.insert(pch);
+                                log += "The SDK couldn't be precompiled, so C++ files compile without it (" + reason + "):\n" + made.output + "\n";
+                                pch.clear();
+                        }
+                }
                 std::vector<std::string> args = Cpp(toolchain);
                 args.insert(args.end(), { "-ivfsoverlay", overlay, "-I" + sdk, "-ffile-prefix-map=" + root + "/=", "-ffile-prefix-map=" + RealPath(root) + "/=", "-ffile-prefix-map=" + sdk + "/=game/cpp/", "-ffile-prefix-map=" + sdkReal + "/=game/cpp/" });
                 if (pch.empty())
@@ -830,14 +793,20 @@ bool HasCppEntry(std::string_view text)
         return false;
 }
 
-bool WasmIsCurrent(const std::string & wasmFile, const std::string & sdk)
+bool WasmIsCurrent(const std::string & wasmFile, const std::string & sdk, bool blood)
 {
-        return Current(wasmFile, Stamp(sdk));
-}
-
-bool BloodIsCurrent(const std::string & wasmFile, const std::string & sdk)
-{
-        return Current(wasmFile, BloodStamp(sdk));
+        std::string stamp, rule;
+        std::vector<std::string> deps;
+        if (!ReadText(wasmFile + ".stamp", stamp) || stamp != (blood ? BloodStamp(sdk) : Stamp(sdk)) || !ReadText(wasmFile + ".d", rule) || !DependencyRule(rule, deps))
+        {
+                return false;
+        }
+        int64_t built = ModifiedNs(wasmFile);
+        return built >= 0 && std::all_of(deps.begin(), deps.end(), [&](const std::string & dep)
+        {
+                int64_t modified = ModifiedNs(dep);
+                return modified >= 0 && modified <= built;
+        });
 }
 
 bool CompileBlood(const std::vector<std::string> & sources, const std::string & wasmFile, const std::string & root, const std::string & sdk, std::string & log)

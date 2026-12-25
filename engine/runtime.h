@@ -788,69 +788,6 @@ namespace engine
                         }
                 }
 
-                inline void rpcReceive(const Args & message, int source)
-                {
-                        State & s = state();
-                        if (message.size() < 3 || !message[0].isNumber())
-                        {
-                                return;
-                        }
-                        int64_t kind = message[0].asInt();
-                        if (kind == 2)
-                        {
-                                auto found = s.calls.find(message[1].asInt());
-                                if (found == s.calls.end())
-                                {
-                                        return;
-                                }
-                                auto waiting = found->second;
-                                s.calls.erase(found);
-                                __engine_budget();
-                                if (message[2].asBool())
-                                {
-                                        settle(waiting, Result{ true, message.size() > 4 ? message[4] : Value() });
-                                }
-                                else
-                                {
-                                        settle(waiting, Result{ false, Value(), message.size() > 3 && message[3].isText() ? message[3].text : "error", message.size() > 4 ? describe(message[4]) : "the rpc failed" });
-                                }
-                                return;
-                        }
-                        if (kind == 3)
-                        {
-                                int64_t which = message[1].asInt();
-                                auto limited = which == 1 || which == 2 ? s.limited[which - 1].find(message[2].asText()) : s.limited[0].end();
-                                if (which >= 1 && which <= 2 && limited != s.limited[which - 1].end() && message.size() > 3)
-                                {
-                                        __engine_budget();
-                                        guarded("The rate limit callback of", message[2].asText(), [&] { limited->second((int)message[3].asInt()); });
-                                }
-                                return;
-                        }
-                        if (kind != 1 || message.size() < 5 || !message[2].isText())
-                        {
-                                return;
-                        }
-                        auto handler = s.rpcs.find(message[2].text);
-                        bool raw = message[3].asBool();
-                        if (handler == s.rpcs.end() || handler->second.raw != raw)
-                        {
-                                return;
-                        }
-                        Args args(message.begin() + 5, message.end());
-                        __engine_budget();
-                        Task<Value> task;
-                        std::string why = guarded("The rpc", message[2].text, [&] { task = handler->second.run(source, args); });
-                        if (why.empty())
-                        {
-                                rpcAnswer(message[1].asInt(), message[2].text, raw, std::move(task));
-                        }
-                        else
-                        {
-                                service("rpc.reply", { message[1].asInt(), false, why });
-                        }
-                }
-
                 inline Task<Result> rpcStart(std::string_view service, Args head, std::string payload)
                 {
                         head.push_back(Value::bytes(payload));
@@ -884,67 +821,6 @@ namespace engine
                         return await(waiting);
                 }
 
-                inline void dbCollect()
-                {
-                        State & s = state();
-                        Value ids = Value::array();
-                        for (const auto & [id, waiting] : s.jobs)
-                        {
-                                ids.push(Value(id));
-                        }
-                        std::optional<Value> answers = service("db.poll", { ids });
-                        for (const Value & entry : answers ? answers->items : Args{})
-                        {
-                                auto found = s.jobs.find(entry[0].asInt(-1));
-                                if (entry.size() != 3 || found == s.jobs.end())
-                                {
-                                        continue;
-                                }
-                                auto waiting = found->second;
-                                s.jobs.erase(found);
-                                __engine_budget();
-                                settle(waiting, entry[1].isText() ? Result{ false, Value(), "error", entry[1].text } : Result{ true, entry[2][0] });
-                        }
-                }
-
-                inline void httpCollect()
-                {
-                        State & s = state();
-                        Value ids = Value::array();
-                        for (const auto & [id, waiting] : s.requests)
-                        {
-                                ids.push(Value(id));
-                        }
-                        std::optional<Value> answers = service("http.poll", { ids });
-                        if (!answers)
-                        {
-                                return;
-                        }
-                        for (const Value & answer : answers->items)
-                        {
-                                auto found = s.requests.find(answer["id"].asInt(-1));
-                                if (found == s.requests.end())
-                                {
-                                        continue;
-                                }
-                                auto waiting = found->second;
-                                s.requests.erase(found);
-                                HttpResponse response;
-                                response.status = (int)answer["status"].asInt();
-                                for (const auto & [name, value] : answer["headers"].pairs)
-                                {
-                                        response.headers[name.text] = value.text;
-                                }
-                                response.body = answer["body"].asText();
-                                if (answer["error"].isText())
-                                {
-                                        response.error = answer["error"].text;
-                                }
-                                __engine_budget();
-                                settle(waiting, std::move(response));
-                        }
-                }
-
                 inline uint64_t schedule(uint64_t ms, bool repeats, std::function<void()> run)
                 {
                         State & s = state();
@@ -960,17 +836,127 @@ namespace engine
                         State & s = state();
                         if (channel == 0 && !raw && name == "@rpc")
                         {
-                                rpcReceive(msgpack::unpackArgs(payload), source);
+                                Args message = msgpack::unpackArgs(payload);
+                                if (message.size() < 3 || !message[0].isNumber())
+                                {
+                                        return;
+                                }
+                                int64_t kind = message[0].asInt();
+                                if (kind == 2)
+                                {
+                                        auto found = s.calls.find(message[1].asInt());
+                                        if (found == s.calls.end())
+                                        {
+                                                return;
+                                        }
+                                        auto waiting = found->second;
+                                        s.calls.erase(found);
+                                        __engine_budget();
+                                        if (message[2].asBool())
+                                        {
+                                                settle(waiting, Result{ true, message.size() > 4 ? message[4] : Value() });
+                                        }
+                                        else
+                                        {
+                                                settle(waiting, Result{ false, Value(), message.size() > 3 && message[3].isText() ? message[3].text : "error", message.size() > 4 ? describe(message[4]) : "the rpc failed" });
+                                        }
+                                        return;
+                                }
+                                if (kind == 3)
+                                {
+                                        int64_t which = message[1].asInt();
+                                        auto limited = which == 1 || which == 2 ? s.limited[which - 1].find(message[2].asText()) : s.limited[0].end();
+                                        if (which >= 1 && which <= 2 && limited != s.limited[which - 1].end() && message.size() > 3)
+                                        {
+                                                __engine_budget();
+                                                guarded("The rate limit callback of", message[2].asText(), [&] { limited->second((int)message[3].asInt()); });
+                                        }
+                                        return;
+                                }
+                                if (kind != 1 || message.size() < 5 || !message[2].isText())
+                                {
+                                        return;
+                                }
+                                auto handler = s.rpcs.find(message[2].text);
+                                bool raw = message[3].asBool();
+                                if (handler == s.rpcs.end() || handler->second.raw != raw)
+                                {
+                                        return;
+                                }
+                                Args args(message.begin() + 5, message.end());
+                                __engine_budget();
+                                Task<Value> task;
+                                std::string why = guarded("The rpc", message[2].text, [&] { task = handler->second.run(source, args); });
+                                if (why.empty())
+                                {
+                                        rpcAnswer(message[1].asInt(), message[2].text, raw, std::move(task));
+                                }
+                                else
+                                {
+                                        service("rpc.reply", { message[1].asInt(), false, why });
+                                }
+                
                                 return;
                         }
                         if (channel == 0 && !raw && name == "@http")
                         {
-                                httpCollect();
+                                Value ids = Value::array();
+                                for (const auto & [id, waiting] : s.requests)
+                                {
+                                        ids.push(Value(id));
+                                }
+                                std::optional<Value> answers = service("http.poll", { ids });
+                                if (!answers)
+                                {
+                                        return;
+                                }
+                                for (const Value & answer : answers->items)
+                                {
+                                        auto found = s.requests.find(answer["id"].asInt(-1));
+                                        if (found == s.requests.end())
+                                        {
+                                                continue;
+                                        }
+                                        auto waiting = found->second;
+                                        s.requests.erase(found);
+                                        HttpResponse response;
+                                        response.status = (int)answer["status"].asInt();
+                                        for (const auto & [name, value] : answer["headers"].pairs)
+                                        {
+                                                response.headers[name.text] = value.text;
+                                        }
+                                        response.body = answer["body"].asText();
+                                        if (answer["error"].isText())
+                                        {
+                                                response.error = answer["error"].text;
+                                        }
+                                        __engine_budget();
+                                        settle(waiting, std::move(response));
+                                }
+                
                                 return;
                         }
                         if (channel == 0 && !raw && name == "@db")
                         {
-                                dbCollect();
+                                Value ids = Value::array();
+                                for (const auto & [id, waiting] : s.jobs)
+                                {
+                                        ids.push(Value(id));
+                                }
+                                std::optional<Value> answers = service("db.poll", { ids });
+                                for (const Value & entry : answers ? answers->items : Args{})
+                                {
+                                        auto found = s.jobs.find(entry[0].asInt(-1));
+                                        if (entry.size() != 3 || found == s.jobs.end())
+                                        {
+                                                continue;
+                                        }
+                                        auto waiting = found->second;
+                                        s.jobs.erase(found);
+                                        __engine_budget();
+                                        settle(waiting, entry[1].isText() ? Result{ false, Value(), "error", entry[1].text } : Result{ true, entry[2][0] });
+                                }
+                
                                 return;
                         }
                         auto found = s.listeners.find({ channel, raw, std::string(name) });
