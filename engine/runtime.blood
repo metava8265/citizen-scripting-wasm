@@ -804,15 +804,19 @@ priv fn hand<R: std.Storable>(move events: Vec<Event>, f: (mut R, Event) -> () f
                 return
         }
         defer { std.hot.box_put<R>(handle, move state) }
+        let first = true
         for e in move events {
-                if was_cancelled() {
+                if !first && was_cancelled() {
                         break
                 }
+                first = false
                 if Host.budget() == 0 {
                         ready(move e)
                         continue
                 }
-                let _ = take_answer()
+                if e is .Call { .. } | .CallRaw { .. } {
+                        let _ = take_answer()
+                }
                 f(mut state, e)
                 match e {
                         .Call { id, name, .. } => finish_call(id, false, name),
@@ -962,53 +966,9 @@ pub fn run_call<R: std.Storable>(name: [u8], payload: [u8], caller: [u8], f: (mu
         status
 }
 
-priv fn advance(now: u64) -> (u64, Vec<str>) needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
-        let delta = if s.last_tick > 0 { now - s.last_tick } else { 0 }
-        s.last_tick = now
-        s.now = now
-        s.turn = s.turn + 1
-        let released = std.mem.replace(mut s.released, Vec.new<str>())
-        if now - s.swept >= 1000 {
-                s.swept = now
-                s.refs.retain { r => r.count > 0 || r.until > now }
-        }
-        (delta, move released)
-}
 
-priv fn due_timers(now: u64) -> Vec<(u64, Due)> needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
-        let fired = Vec.new<(u64, Due)>()
-        let turn = s.turn
-        for t in mut s.timers {
-                if t.at <= now && t.turn != turn {
-                        fired.push((t.id, t.due.clone()))
-                        if t.repeats {
-                                t.at = now + std.num.max(t.ms, 1)
-                        }
-                }
-        }
-        s.timers.retain { t => t.repeats || t.at > now || t.turn == turn }
-        fired
-}
 
-priv fn tick_ids() -> Vec<u64> needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
-        s.ticks.clone()
-}
 
-priv fn jobs(process: bool) -> Vec<(i32, u64)> needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
-        if process { s.processes.clone() } else { s.workers.clone() }
-}
 
 priv fn drop_job(process: bool, host: i32) needs { Host } {
         let h = Host.kept(0)
@@ -1034,8 +994,37 @@ pub fn add_job(process: bool, host: i32) -> u64 needs { Host } {
         id
 }
 
-priv fn poll(mut events: Vec<Event>) needs { Host } {
-        for job in jobs(false) {
+priv struct Plan { delta: u64, released: Vec<str>, fired: Vec<(u64, Due)>, ticks: Vec<u64>, workers: Vec<(i32, u64)>, processes: Vec<(i32, u64)> }
+
+priv fn plan(now: u64) -> Plan needs { Host } {
+        let h = Host.kept(0)
+        let s = std.hot.box_take<Sdk>(h)
+        defer { std.hot.box_put<Sdk>(h, move s) }
+        let delta = if s.last_tick > 0 { now - s.last_tick } else { 0 }
+        s.last_tick = now
+        s.now = now
+        s.turn = s.turn + 1
+        if now - s.swept >= 1000 {
+                s.swept = now
+                s.refs.retain { r => r.count > 0 || r.until > now }
+        }
+        let fired = Vec.new<(u64, Due)>()
+        let turn = s.turn
+        for t in mut s.timers {
+                if t.at <= now && t.turn != turn {
+                        fired.push((t.id, t.due.clone()))
+                        if t.repeats {
+                                t.at = now + std.num.max(t.ms, 1)
+                        }
+                }
+        }
+        s.timers.retain { t => t.repeats || t.at > now || t.turn == turn }
+        let released = std.mem.replace(mut s.released, Vec.new<str>())
+        Plan { delta, released: move released, fired: move fired, ticks: s.ticks.clone(), workers: s.workers.clone(), processes: s.processes.clone() }
+}
+
+priv fn poll(p: Plan, mut events: Vec<Event>) needs { Host } {
+        for job in p.workers {
                 let size = Host.worker_poll(job.0)
                 if size == -3 {
                         continue
@@ -1049,7 +1038,7 @@ priv fn poll(mut events: Vec<Event>) needs { Host } {
                         events.push(answered(job.1, false, .Nil, "error", host_error()))
                 }
         }
-        for job in jobs(true) {
+        for job in p.processes {
                 let size = Host.process_poll(job.0)
                 if size == -3 {
                         continue
@@ -1066,13 +1055,13 @@ priv fn poll(mut events: Vec<Event>) needs { Host } {
 }
 
 pub fn run_tick<R: std.Storable>(now: i64, f: (mut R, Event) -> () from { f }) needs { Host } {
-        let (delta, released) = advance(now.to_u64())
-        for reference in released {
+        let p = plan(now.to_u64())
+        for reference in p.released {
                 let parts = split_ref(reference)
                 let _ = invoke(parts.0, "$$del:${parts.1}", [])
         }
         let events = Vec.new<Event>()
-        for fired in due_timers(now.to_u64()) {
+        for fired in p.fired {
                 match fired.1 {
                         .User => events.push(.Timer { id: fired.0 }),
                         .Expire { wait } => {
@@ -1082,10 +1071,10 @@ pub fn run_tick<R: std.Storable>(now: i64, f: (mut R, Event) -> () from { f }) n
                         .Later { event } => events.push(event.clone()),
                 }
         }
-        for id in tick_ids() {
-                events.push(.Tick { id, dt: delta })
+        for id in p.ticks {
+                events.push(.Tick { id, dt: p.delta })
         }
-        poll(mut events)
+        poll(p, mut events)
         hand<R>(move events, f)
 }
 

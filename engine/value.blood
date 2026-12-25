@@ -746,3 +746,96 @@ pub fn json_decode(text: str) -> Option<Value> {
         }
         .Some(move v)
 }
+
+pub struct BadArgument { pub index: u64, pub expected: str }
+
+impl std.Show for BadArgument {
+        fn show(x: BadArgument, mut s: str) {
+                s.push("argument ${x.index + 1} isn't ${x.expected}")
+        }
+}
+
+pub struct Args { items: Vec<Value>, at: u64 = 0 }
+
+pub fn Args.of(items: [Value]) -> Args {
+        Args { items: items.to_vec() }
+}
+
+pub fn Args.left(r: Args) -> u64 {
+        if r.at < r.items.len() { r.items.len() - r.at } else { 0 }
+}
+
+pub fn Args.value(mut r: Args) -> Value {
+        let v = args_at(r.items, r.at)
+        r.at = r.at + 1
+        v
+}
+
+pub fn Args.rest(mut r: Args) -> Vec<Value> {
+        let out = Vec.new<Value>()
+        while r.at < r.items.len() {
+                out.push(r.value())
+        }
+        out
+}
+
+pub fn Args.int(mut r: Args) -> i64 fails { BadArgument } {
+        let index = r.at
+        let v = r.value()
+        if v is .Int(n) {
+                return n
+        }
+        if v is .Float(f) && f.is_finite() && f.floor() == f && f < 9.2e18 && f > -9.2e18 {
+                return f.to_i64()
+        }
+        fail BadArgument { index, expected: "a whole number" }
+}
+
+pub fn Args.player(mut r: Args) -> i32 fails { BadArgument } {
+        let index = r.at
+        let n = r.int()?
+        if n < 1 || n > 2147483647 {
+                fail BadArgument { index, expected: "a player id" }
+        }
+        n.to_i32()
+}
+
+pub fn Args.float(mut r: Args) -> f64 fails { BadArgument } {
+        let index = r.at
+        match r.value() {
+                .Float(f) => f,
+                .Int(n) => n.to_f64(),
+                _ => fail BadArgument { index, expected: "a number" },
+        }
+}
+
+pub fn Args.text(mut r: Args) -> str fails { BadArgument } {
+        let index = r.at
+        match r.value() {
+                .Text(t) => t.clone(),
+                _ => fail BadArgument { index, expected: "text" },
+        }
+}
+
+pub fn Args.flag(mut r: Args) -> bool fails { BadArgument } {
+        let index = r.at
+        match r.value() {
+                .Bool(b) => b,
+                _ => fail BadArgument { index, expected: "true or false" },
+        }
+}
+
+pub fn Args.bytes(mut r: Args) -> Vec<u8> fails { BadArgument } {
+        let index = r.at
+        match r.value() {
+                .Bytes(b) => b.clone(),
+                .Text(t) => std.bytes.of_str(t),
+                _ => fail BadArgument { index, expected: "bytes" },
+        }
+}
+
+pub fn Args.vector3(mut r: Args) -> Vector3 fails { BadArgument } {
+        let index = r.at
+        let .Some(v) = r.value().as_vector3() else { fail BadArgument { index, expected: "a vector" } }
+        v
+}

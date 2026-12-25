@@ -1,6 +1,7 @@
 #include "IScriptPlugin.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstring>
 #include <ctime>
@@ -913,6 +914,59 @@ void WasmModule::Free(uint32_t at, size_t size)
         }
 }
 
+std::string WasmModule::BloodTrap(const std::string & why)
+{
+        static const char * const NAMES[] = { "integer_overflow", "division_by_zero", "shift_out_of_bounds", "bounds_check", "requires_violation", "ensures_violation", "arena_out_of_memory", "step_budget_exceeded", "assertion_failed", "utf8_boundary", "heap_budget_exceeded", "callback_off_thread", "host_memory_limit", "host_depth_limit" };
+        wasmtime_context_t * context = wasmtime_store_context(store);
+        wasmtime_val_t pointer{};
+        wasm_trap_t * trap = nullptr;
+        wasmtime_error_t * failed = wasmtime_func_call(context, &bloodTrap, nullptr, 0, &pointer, 1, &trap);
+        uint32_t kind = 0;
+        if (!failed && !trap && U32(pointer) + 16 <= wasmtime_memory_data_size(context, &memory))
+        {
+                memcpy(&kind, wasmtime_memory_data(context, &memory) + U32(pointer), 4);
+        }
+        else
+        {
+                WasmError(failed, trap);
+        }
+        if (why.find("wasm `unreachable` instruction executed") == std::string::npos || kind == 0)
+        {
+                return why;
+        }
+        std::string out = kind <= sizeof(NAMES) / sizeof(NAMES[0]) ? NAMES[kind - 1] : kind == 21 ? "deadlock" : "trap " + std::to_string(kind - 1);
+        size_t at = 0;
+        int frame = 0;
+        while (at < why.size())
+        {
+                size_t end = why.find('\n', at);
+                std::string line = why.substr(at, end == std::string::npos ? std::string::npos : end - at);
+                at = end == std::string::npos ? why.size() : end + 1;
+                size_t bang = line.find('!');
+                if (line.find(" - ") == std::string::npos || bang == std::string::npos)
+                {
+                        continue;
+                }
+                std::string name = line.substr(bang + 1);
+                if (name.starts_with(".L__blood") || name.starts_with("__blood_") || name.starts_with("qfnthunk_"))
+                {
+                        continue;
+                }
+                if (name.starts_with("blood$"))
+                {
+                        name = name.substr(6, name.find('$', 6) - 6);
+                        name = name.substr(name.find('_') + 1);
+                        size_t hash = name.rfind('_');
+                        if (hash != std::string::npos && name.size() - hash > 16 && std::all_of(name.begin() + (ptrdiff_t)hash + 1, name.end(), [](char c) { return std::isxdigit((unsigned char)c); }))
+                        {
+                                name.erase(hash);
+                        }
+                }
+                out += (frame++ == 0 ? " in " : " < ") + name;
+        }
+        return out;
+}
+
 bool WasmModule::Call(const wasmtime_func_t & function, const wasmtime_val_t * args, size_t count, wasmtime_val_t * results, size_t resultCount, const char * what, bool start)
 {
         WasmScriptRuntime & owner = *runtime;
@@ -946,7 +1000,12 @@ bool WasmModule::Call(const wasmtime_func_t & function, const wasmtime_val_t * a
                 return true;
         }
         bool overran = std::exchange(owner.overran, false);
+        bool trapped = trap != nullptr;
         std::string why = WasmError(failed, trap);
+        if (blood && trapped)
+        {
+                why = BloodTrap(why);
+        }
         faulted = true;
         owner.Trace(SCRIPT_LEVEL_ERROR, file + ": " + what + (overran ? " ran for over " + std::to_string(owner.budgetMs) + " ms and was stopped (" : " failed (") + why + "); the module starts again on the next tick");
         if (std::exchange(outOfMemory, false))
@@ -1136,6 +1195,7 @@ bool WasmScriptRuntime::Instantiate(const std::shared_ptr<WasmModule> & module)
                 return false;
         }
         module->memory = memory.of.memory;
+        module->blood = exported("__blood_last_trap_ptr", module->bloodTrap);
         wasmtime_func_t initialize;
         if ((exported("_initialize", initialize) || exported("__wasm_call_ctors", initialize)) && !module->Call(initialize, nullptr, 0, nullptr, 0, "_initialize", true))
         {

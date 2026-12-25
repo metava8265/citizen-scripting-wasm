@@ -385,7 +385,7 @@ namespace
 
         std::vector<std::string> BloodBuild(const std::string & blood, const std::string & wasmFile)
         {
-                return { blood + "/blood", "build", "glue", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o", wasmFile };
+                return { blood + "/blood", "build", "glue", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "--symbols", "-o", wasmFile };
         }
 
         std::string BloodStamp(const std::string & sdk)
@@ -881,11 +881,17 @@ bool CompileBlood(const std::vector<std::string> & sources, const std::string & 
         std::filesystem::create_directories(bloodState, error);
         std::filesystem::create_directories(folder, error);
         bool ok = true;
+        std::vector<std::pair<std::string, std::string>> renames{ { work + "/", "" } };
         for (const auto & entry : std::filesystem::directory_iterator(sdk, error))
         {
                 std::string name = entry.path().filename().string();
                 std::string text;
-                if (entry.is_regular_file(error) && name.ends_with(".blood") && !(ReadText(entry.path().string(), text) && WriteText(work + "/engine/" + name, text)))
+                if (!entry.is_regular_file(error) || !name.ends_with(".blood"))
+                {
+                        continue;
+                }
+                renames.emplace_back("engine/" + name, "game/blood/" + name);
+                if (!(ReadText(entry.path().string(), text) && WriteText(work + "/engine/" + name, text)))
                 {
                         log += "The Blood SDK's " + name + " couldn't be copied\n";
                         ok = false;
@@ -903,7 +909,9 @@ bool CompileBlood(const std::vector<std::string> & sources, const std::string & 
                         continue;
                 }
                 worker = worker || text.find("pub fn worker(") != std::string::npos;
-                std::filesystem::path copy = std::filesystem::path(work + "/server") / std::filesystem::path(real.substr(rootReal.size() + 1));
+                std::string relative = real.substr(rootReal.size() + 1);
+                renames.emplace_back("server/" + relative, relative);
+                std::filesystem::path copy = std::filesystem::path(work + "/server") / relative;
                 std::filesystem::create_directories(copy.parent_path(), error);
                 ok = WriteText(copy.string(), text) && ok;
         }
@@ -980,10 +988,18 @@ bool CompileBlood(const std::vector<std::string> & sources, const std::string & 
                 size_t end = result.output.find('\n', at);
                 std::string line = result.output.substr(at, end == std::string::npos ? std::string::npos : end - at);
                 at = end == std::string::npos ? result.output.size() : end + 1;
-                if (!line.starts_with("ok: built "))
+                if (line.starts_with("ok: built "))
                 {
-                        output += line + "\n";
+                        continue;
                 }
+                for (const auto & [from, to] : renames)
+                {
+                        for (size_t found = line.find(from); found != std::string::npos; found = line.find(from, found + to.size()))
+                        {
+                                line.replace(found, from.size(), to);
+                        }
+                }
+                output += line + "\n";
         }
         if (ProcessFailed(result, reason) || !made)
         {

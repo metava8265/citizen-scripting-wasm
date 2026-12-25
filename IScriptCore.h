@@ -555,6 +555,8 @@ struct WasmModule
         wasmtime_func_t event{};
         wasmtime_func_t call{};
         wasmtime_func_t handlers{};
+        wasmtime_func_t bloodTrap{};
+        bool blood = false;
         std::set<Listened> listening;
         std::string stdio;
         uint32_t scratch = 0;
@@ -565,6 +567,7 @@ struct WasmModule
         bool faulted = false;
         bool gone = false;
 
+        std::string BloodTrap(const std::string & why);
         uint32_t Copy(std::string_view bytes);
         uint32_t Stage(std::string_view bytes, size_t & used);
         void Free(uint32_t at, size_t size);
