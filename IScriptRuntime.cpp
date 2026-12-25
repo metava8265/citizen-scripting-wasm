@@ -1125,6 +1125,36 @@ bool WasmModule::Settle(wasmtime_error_t * failed, wasm_trap_t * trap, const std
                                                 name.erase(hash);
                                         }
                                 }
+                                std::string function = name.starts_with("server.") ? name.substr(7) : std::string();
+                                std::string at;
+                                for (size_t source = 0; source < sources.size() && !function.empty() && at.empty(); source++)
+                                {
+                                        std::string text;
+                                        if (!g_host->OpenFile(owner.resource, sources[source].c_str(), Collect, &text))
+                                        {
+                                                continue;
+                                        }
+                                        size_t start = 0;
+                                        for (int number = 1; start < text.size() && at.empty(); number++)
+                                        {
+                                                size_t end = text.find('\n', start);
+                                                std::string_view row = std::string_view(text).substr(start, end == std::string::npos ? std::string::npos : end - start);
+                                                row.remove_prefix(std::min(row.find_first_not_of(" \t"), row.size()));
+                                                for (const char * open : { "(", "<" })
+                                                {
+                                                        size_t hit = row.starts_with("//") ? std::string_view::npos : row.find("fn " + function + open);
+                                                        if (hit != std::string_view::npos && (hit == 0 || row[hit - 1] == ' '))
+                                                        {
+                                                                at = sources[source] + ":" + std::to_string(number);
+                                                        }
+                                                }
+                                                start = end == std::string::npos ? text.size() : end + 1;
+                                        }
+                                }
+                                if (!at.empty())
+                                {
+                                        name += " (" + at + ")";
+                                }
                                 out += (frame++ == 0 ? " in " : " < ") + name;
                         }
                         why = out;
@@ -1360,6 +1390,14 @@ bool WasmScriptRuntime::Finish()
 {
         bool all = true;
         bool bloodDone = false;
+        std::vector<std::string> bloodFiles;
+        for (const std::string & each : files)
+        {
+                if (each.ends_with(".blood"))
+                {
+                        bloodFiles.push_back(each);
+                }
+        }
         for (const std::string & file : files)
         {
                 if (file.ends_with(".h") || file.ends_with(".hpp") || (file.ends_with(".blood") && bloodDone))
@@ -1386,17 +1424,9 @@ bool WasmScriptRuntime::Finish()
                 else
                 {
                         bool blood = file.ends_with(".blood");
-                        std::vector<std::string> sources;
                         if (blood)
                         {
                                 bloodDone = true;
-                                for (const std::string & each : files)
-                                {
-                                        if (each.ends_with(".blood"))
-                                        {
-                                                sources.push_back(root + "/" + each);
-                                        }
-                                }
                         }
                         else
                         {
@@ -1418,7 +1448,7 @@ bool WasmScriptRuntime::Finish()
                         {
                                 Trace(SCRIPT_LEVEL_INFO, "Compiling " + file);
                                 std::string log;
-                                bool compiled = blood ? CompileBlood(sources, wasmFile, root, bloodSdk, log) : CompileCpp(path, wasmFile, root, sdk, log);
+                                bool compiled = blood ? CompileBlood(bloodFiles, wasmFile, root, bloodSdk, log) : CompileCpp(path, wasmFile, root, sdk, log);
                                 while (!log.empty() && log.back() == '\n')
                                 {
                                         log.pop_back();
@@ -1459,6 +1489,10 @@ bool WasmScriptRuntime::Finish()
                 }
                 auto module = std::make_shared<WasmModule>();
                 module->file = file;
+                if (file.ends_with(".blood"))
+                {
+                        module->sources = bloodFiles;
+                }
                 module->module = code;
                 modules.push_back(module);
                 if (!Instantiate(module))
@@ -1492,6 +1526,7 @@ void WasmScriptRuntime::Tick(uint64_t now)
                 }
                 auto fresh = std::make_shared<WasmModule>();
                 fresh->file = module->file;
+                fresh->sources = module->sources;
                 fresh->module = wasmtime_module_clone(module->module);
                 Destroy(*module);
                 module = fresh;

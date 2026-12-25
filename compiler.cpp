@@ -869,7 +869,7 @@ bool CompileBlood(const std::vector<std::string> & sources, const std::string & 
         bool worker = false;
         for (const std::string & source : sources)
         {
-                std::string real = RealPath(source);
+                std::string real = RealPath(root + "/" + source);
                 std::string text;
                 if (!Inside(real, rootReal) || !ReadText(real, text))
                 {
@@ -979,7 +979,7 @@ bool CompileBlood(const std::vector<std::string> & sources, const std::string & 
         std::string rule = EscapeDependency(wasmFile) + ":";
         for (const std::string & source : sources)
         {
-                rule += " " + EscapeDependency(RealPath(source));
+                rule += " " + EscapeDependency(RealPath(root + "/" + source));
         }
         return WriteText(wasmFile, module) && WriteText(wasmFile + ".d", rule + "\n") && WriteText(wasmFile + ".stamp", BloodStamp(sdk));
 }

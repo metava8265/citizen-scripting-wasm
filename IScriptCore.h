@@ -565,6 +565,7 @@ struct WasmModule
         wasmtime_func_t handlers{};
         wasmtime_func_t bloodTrap{};
         bool blood = false;
+        std::vector<std::string> sources;
         std::set<Listened> listening;
         std::string stdio;
         uint32_t scratch = 0;
