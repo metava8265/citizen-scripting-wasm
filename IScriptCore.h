@@ -532,7 +532,7 @@ bool HasCppEntry(std::string_view text);
 bool WasmIsCurrent(const std::string & wasmFile, const std::string & sdk, bool blood);
 bool CompileCpp(const std::string & source, const std::string & wasmFile, const std::string & root, const std::string & sdk, std::string & log);
 bool CompileBlood(const std::vector<std::string> & sources, const std::string & wasmFile, const std::string & root, const std::string & sdk, std::string & log);
-wasmtime_module_t * LoadWasmFile(const std::string & path, const std::string & root, const std::string & compiledStem, std::string & error);
+wasmtime_module_t * LoadWasmFile(const std::string & path, const std::string & root, const std::string & compiledStem, std::string & error, std::string & warning);
 
 class WasmScriptRuntime;
 
@@ -621,6 +621,28 @@ public:
                 ProcessResult result;
         };
 
+        struct Part
+        {
+                std::string file;
+                std::string wasmFile;
+                std::string folder;
+                std::string compiledStem;
+                bool blood = false;
+                bool compile = false;
+                std::vector<std::string> sources;
+                wasmtime_module_t * code = nullptr;
+                std::vector<std::pair<ScriptLevel, std::string>> notes;
+        };
+
+        struct Build
+        {
+                std::thread thread;
+                std::mutex lock;
+                bool done = false;
+                bool abandoned = false;
+                std::vector<Part> parts;
+        };
+
         WasmScriptRuntime(ScriptResource * resource, const ScriptResourceInfo & info);
         ~WasmScriptRuntime();
 
@@ -667,6 +689,9 @@ public:
 private:
         std::vector<std::shared_ptr<WasmModule>> modules;
         std::vector<std::string> files;
+        std::shared_ptr<Build> building;
+        std::vector<QueuedEvent> early;
+        bool earlyDropped = false;
         ScriptStrikes strikes{};
 
         bool Instantiate(const std::shared_ptr<WasmModule> & module);

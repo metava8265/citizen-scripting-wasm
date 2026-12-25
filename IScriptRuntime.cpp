@@ -1179,6 +1179,26 @@ WasmScriptRuntime::WasmScriptRuntime(ScriptResource * owner, const ScriptResourc
 
 WasmScriptRuntime::~WasmScriptRuntime()
 {
+        if (building)
+        {
+                std::lock_guard<std::mutex> guard(building->lock);
+                if (building->done)
+                {
+                        building->thread.join();
+                        for (Part & part : building->parts)
+                        {
+                                if (part.code)
+                                {
+                                        wasmtime_module_delete(part.code);
+                                }
+                        }
+                }
+                else
+                {
+                        building->abandoned = true;
+                        building->thread.detach();
+                }
+        }
         for (auto & [id, worker] : workers)
         {
                 worker->cancelled.store(true, std::memory_order_relaxed);
@@ -1398,21 +1418,22 @@ bool WasmScriptRuntime::Finish()
                         bloodFiles.push_back(each);
                 }
         }
+        auto build = std::make_shared<Build>();
         for (const std::string & file : files)
         {
                 if (file.ends_with(".h") || file.ends_with(".hpp") || (file.ends_with(".blood") && bloodDone))
                 {
                         continue;
                 }
-                int64_t began = Clock();
-                bool compiledNow = false;
+                Part part;
+                part.file = file;
+                part.blood = file.ends_with(".blood");
                 std::string stem = std::filesystem::path(file).replace_extension().string();
                 std::string key = name + "." + stem;
                 std::replace(key.begin(), key.end(), '/', '.');
-                std::string compiledStem = (file.ends_with(".blood") ? bloodCache : cache) + "/" + key;
-                std::string path = root + "/" + file;
-                std::string wasmFile = path;
-                std::string folder = root;
+                part.compiledStem = (part.blood ? bloodCache : cache) + "/" + key;
+                part.wasmFile = root + "/" + file;
+                part.folder = root;
                 if (file.ends_with(".wasm"))
                 {
                         std::error_code error;
@@ -1423,10 +1444,10 @@ bool WasmScriptRuntime::Finish()
                 }
                 else
                 {
-                        bool blood = file.ends_with(".blood");
-                        if (blood)
+                        if (part.blood)
                         {
                                 bloodDone = true;
+                                part.sources = bloodFiles;
                         }
                         else
                         {
@@ -1442,68 +1463,90 @@ bool WasmScriptRuntime::Finish()
                                         continue;
                                 }
                         }
-                        wasmFile = compiledStem + ".wasm";
-                        folder = blood ? bloodCache : cache;
-                        if (!WasmIsCurrent(wasmFile, blood ? bloodSdk : sdk, blood))
+                        part.wasmFile = part.compiledStem + ".wasm";
+                        part.folder = part.blood ? bloodCache : cache;
+                        part.compile = !WasmIsCurrent(part.wasmFile, part.blood ? bloodSdk : sdk, part.blood);
+                        if (part.compile)
                         {
                                 Trace(SCRIPT_LEVEL_INFO, "Compiling " + file);
+                        }
+                }
+                build->parts.push_back(std::move(part));
+        }
+        files.clear();
+        if (!all || build->parts.empty())
+        {
+                return all;
+        }
+        building = build;
+        build->thread = std::thread([build, root = root, sdk = sdk, bloodSdk = bloodSdk]
+        {
+                static std::mutex compiling;
+                for (Part & part : build->parts)
+                {
+                        int64_t began = Clock();
+                        if (part.compile)
+                        {
                                 std::string log;
-                                bool compiled = blood ? CompileBlood(bloodFiles, wasmFile, root, bloodSdk, log) : CompileCpp(path, wasmFile, root, sdk, log);
+                                bool compiled = false;
+                                {
+                                        std::lock_guard<std::mutex> guard(compiling);
+                                        compiled = part.blood ? CompileBlood(part.sources, part.wasmFile, root, bloodSdk, log) : CompileCpp(root + "/" + part.file, part.wasmFile, root, sdk, log);
+                                }
                                 while (!log.empty() && log.back() == '\n')
                                 {
                                         log.pop_back();
                                 }
                                 if (!log.empty())
                                 {
-                                        Trace(compiled ? SCRIPT_LEVEL_INFO : SCRIPT_LEVEL_ERROR, log);
+                                        part.notes.emplace_back(compiled ? SCRIPT_LEVEL_INFO : SCRIPT_LEVEL_ERROR, log);
                                 }
                                 if (!compiled)
                                 {
-                                        all = false;
                                         continue;
                                 }
-                                compiledNow = true;
+                        }
+                        std::string why;
+                        std::string warning;
+                        part.code = LoadWasmFile(part.wasmFile, part.folder, part.compiledStem, why, warning);
+                        if (!warning.empty())
+                        {
+                                part.notes.emplace_back(SCRIPT_LEVEL_WARNING, warning);
+                        }
+                        std::error_code touched;
+                        if (!part.file.ends_with(".wasm"))
+                        {
+                                std::filesystem::last_write_time(part.wasmFile, std::filesystem::file_time_type::clock::now(), touched);
+                        }
+                        if (!part.code)
+                        {
+                                part.notes.emplace_back(SCRIPT_LEVEL_ERROR, why);
+                                continue;
+                        }
+                        std::string ms = std::to_string((Clock() - began) / 1000000);
+                        if (part.compile)
+                        {
+                                part.notes.emplace_back(SCRIPT_LEVEL_INFO, "Successfully compiled " + part.file + ", sandboxed (" + ms + " ms)");
+                        }
+                        else if (!part.file.ends_with(".wasm"))
+                        {
+                                part.notes.emplace_back(SCRIPT_LEVEL_INFO, part.file + ": source unchanged, using cache (" + ms + " ms)");
                         }
                 }
-                std::string why;
-                wasmtime_module_t * code = LoadWasmFile(wasmFile, folder, compiledStem, why);
-                std::error_code touched;
-                if (!file.ends_with(".wasm"))
+                std::lock_guard<std::mutex> guard(build->lock);
+                build->done = true;
+                if (build->abandoned)
                 {
-                        std::filesystem::last_write_time(wasmFile, std::filesystem::file_time_type::clock::now(), touched);
+                        for (Part & part : build->parts)
+                        {
+                                if (part.code)
+                                {
+                                        wasmtime_module_delete(part.code);
+                                }
+                        }
                 }
-                if (!code)
-                {
-                        Trace(SCRIPT_LEVEL_ERROR, why);
-                        all = false;
-                        continue;
-                }
-                std::string ms = std::to_string((Clock() - began) / 1000000);
-                if (compiledNow)
-                {
-                        Trace(SCRIPT_LEVEL_INFO, "Successfully compiled " + file + ", sandboxed (" + ms + " ms)");
-                }
-                else if (!file.ends_with(".wasm"))
-                {
-                        Trace(SCRIPT_LEVEL_INFO, file + ": source unchanged, using cache (" + ms + " ms)");
-                }
-                auto module = std::make_shared<WasmModule>();
-                module->file = file;
-                if (file.ends_with(".blood"))
-                {
-                        module->sources = bloodFiles;
-                }
-                module->module = code;
-                modules.push_back(module);
-                if (!Instantiate(module))
-                {
-                        Destroy(*module);
-                        modules.pop_back();
-                        all = false;
-                }
-        }
-        files.clear();
-        return all;
+        });
+        return true;
 }
 
 void WasmScriptRuntime::Tick(uint64_t now)
@@ -1511,6 +1554,53 @@ void WasmScriptRuntime::Tick(uint64_t now)
         if (condemned)
         {
                 return;
+        }
+        if (building)
+        {
+                {
+                        std::lock_guard<std::mutex> guard(building->lock);
+                        if (!building->done)
+                        {
+                                return;
+                        }
+                }
+                building->thread.join();
+                std::shared_ptr<Build> built = std::move(building);
+                bool every = true;
+                for (Part & part : built->parts)
+                {
+                        for (const auto & [level, text] : part.notes)
+                        {
+                                Trace(level, text);
+                        }
+                        if (!part.code)
+                        {
+                                every = false;
+                                continue;
+                        }
+                        auto module = std::make_shared<WasmModule>();
+                        module->file = part.file;
+                        module->sources = part.sources;
+                        module->module = std::exchange(part.code, nullptr);
+                        modules.push_back(module);
+                        if (!Instantiate(module))
+                        {
+                                Destroy(*module);
+                                modules.pop_back();
+                                every = false;
+                        }
+                }
+                std::vector<QueuedEvent> waited;
+                waited.swap(early);
+                if (!every)
+                {
+                        Condemn("couldn't all be built and started");
+                        return;
+                }
+                for (const QueuedEvent & queued : waited)
+                {
+                        TriggerEvent((ScriptChannel)queued.channel, queued.name, queued.payload, queued.source, queued.raw);
+                }
         }
         for (size_t i = 0; i < modules.size(); i++)
         {
@@ -1576,6 +1666,19 @@ void WasmScriptRuntime::Deliver(const std::shared_ptr<WasmModule> & module, int 
 
 void WasmScriptRuntime::TriggerEvent(ScriptChannel channel, std::string_view event, std::string_view payload, int source, bool raw)
 {
+        if (building)
+        {
+                if (early.size() < 4096)
+                {
+                        early.push_back(QueuedEvent{ (int)channel, std::string(event), std::string(payload), source, raw });
+                }
+                else if (!earlyDropped)
+                {
+                        earlyDropped = true;
+                        Trace(SCRIPT_LEVEL_WARNING, "4096 events came while it was still compiling: the ones after them are dropped");
+                }
+                return;
+        }
         Listened key{ (int)channel, raw, std::string(event) };
         std::vector<std::shared_ptr<WasmModule>> targets = modules;
         for (const auto & module : targets)
@@ -1589,6 +1692,12 @@ void WasmScriptRuntime::TriggerEvent(ScriptChannel channel, std::string_view eve
 
 int WasmScriptRuntime::CallRef(std::string_view event, std::string_view payload, ScriptSink sink, void * context)
 {
+        if (building)
+        {
+                std::string why = name + " is still compiling and takes no calls until it starts";
+                sink(context, why.data(), why.size());
+                return 2;
+        }
         size_t callerSize = 0;
         const char * caller = g_host->ExportCaller(&callerSize);
         std::string callerName(caller ? caller : "", caller ? callerSize : 0);
@@ -1665,6 +1774,10 @@ size_t WasmScriptRuntime::GetMemoryUsage() const
 
 int WasmScriptRuntime::Handlers()
 {
+        if (building)
+        {
+                return 1;
+        }
         int total = 0;
         for (const auto & module : modules)
         {
@@ -1683,7 +1796,7 @@ int WasmScriptRuntime::Handlers()
 
 bool WasmScriptRuntime::Listens(ScriptChannel channel, std::string_view event, bool raw) const
 {
-        return listening.count(Listened{ (int)channel, raw, std::string(event) }) > 0;
+        return building || listening.count(Listened{ (int)channel, raw, std::string(event) }) > 0;
 }
 
 namespace

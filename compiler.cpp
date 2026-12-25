@@ -984,7 +984,7 @@ bool CompileBlood(const std::vector<std::string> & sources, const std::string & 
         return WriteText(wasmFile, module) && WriteText(wasmFile + ".d", rule + "\n") && WriteText(wasmFile + ".stamp", BloodStamp(sdk));
 }
 
-wasmtime_module_t * LoadWasmFile(const std::string & path, const std::string & root, const std::string & compiledStem, std::string & error)
+wasmtime_module_t * LoadWasmFile(const std::string & path, const std::string & root, const std::string & compiledStem, std::string & error, std::string & warning)
 {
         int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
         std::string real = fd >= 0 ? RealPath("/proc/self/fd/" + std::to_string(fd)) : std::string();
@@ -1031,8 +1031,7 @@ wasmtime_module_t * LoadWasmFile(const std::string & path, const std::string & r
                 close(saved);
                 if (!trusted)
                 {
-                        std::string text = compiled + " isn't owned by the server or others can write it, so it isn't loaded: the module is compiled from its .wasm again";
-                        g_host->EngineLog("scripting", SCRIPT_LEVEL_WARNING, text.data(), text.size());
+                        warning = compiled + " isn't owned by the server or others can write it, so it isn't loaded: the module is compiled from its .wasm again";
                 }
                 else if (wasmtime_error_t * failed = wasmtime_module_deserialize(WasmEngine(), (const uint8_t *)code.data(), code.size(), &module))
                 {
