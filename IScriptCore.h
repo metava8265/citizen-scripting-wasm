@@ -539,6 +539,15 @@ class WasmScriptRuntime;
 
 using Listened = std::tuple<int, bool, std::string>;
 
+struct QueuedEvent
+{
+        int channel = 0;
+        std::string name;
+        std::string payload;
+        int source = 0;
+        bool raw = false;
+};
+
 struct WasmModule
 {
         WasmScriptRuntime * runtime = nullptr;
@@ -563,6 +572,16 @@ struct WasmModule
         int64_t kept[2] = {};
         int64_t limit = 0;
         int depth = 0;
+        wasmtime_call_future_t * waiting = nullptr;
+        std::vector<wasmtime_val_t> waitingArgs;
+        wasm_trap_t * waitingTrap = nullptr;
+        wasmtime_error_t * waitingFailed = nullptr;
+        std::string waitingWhat;
+        wasmtime_val_t * pauseResult = nullptr;
+        int64_t wakeAt = 0;
+        bool pausable = false;
+        std::vector<QueuedEvent> queued;
+        std::vector<std::pair<uint32_t, size_t>> laterFrees;
         bool outOfMemory = false;
         bool faulted = false;
         bool gone = false;
@@ -571,6 +590,8 @@ struct WasmModule
         uint32_t Stage(std::string_view bytes, size_t & used);
         void Free(uint32_t at, size_t size);
         bool Call(const wasmtime_func_t & function, const wasmtime_val_t * args, size_t count, wasmtime_val_t * results, size_t resultCount, const char * what, bool start);
+        bool Resume();
+        bool Settle(wasmtime_error_t * failed, wasm_trap_t * trap, const std::string & what);
 };
 
 class WasmScriptRuntime
@@ -650,6 +671,7 @@ private:
 
         bool Instantiate(const std::shared_ptr<WasmModule> & module);
         void Destroy(WasmModule & module);
+        void Deliver(const std::shared_ptr<WasmModule> & module, int channel, std::string_view event, std::string_view payload, int source, bool raw);
 };
 
 #endif

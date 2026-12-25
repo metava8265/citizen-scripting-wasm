@@ -92,6 +92,14 @@ namespace
                 return *((WasmModule *)env)->runtime;
         }
 
+        void Big(std::string & out, uint64_t value, int size)
+        {
+                for (int shift = (size - 1) * 8; shift >= 0; shift -= 8)
+                {
+                        out += (char)(value >> shift);
+                }
+        }
+
         std::pair<uint8_t *, size_t> Memory(wasmtime_caller_t * caller)
         {
                 wasmtime_extern_t exported;
@@ -461,6 +469,57 @@ namespace
                 return nullptr;
         }
 
+        void Pause(void * env, wasmtime_caller_t *, const wasmtime_val_t * args, size_t, wasmtime_val_t * results, size_t, wasm_trap_t **, wasmtime_async_continuation_t * continuation)
+        {
+                WasmModule & module = *(WasmModule *)env;
+                results[0] = I32(-1);
+                continuation->callback = [](void *) { return true; };
+                continuation->env = nullptr;
+                continuation->finalizer = nullptr;
+                if (!module.pausable || module.depth != 1)
+                {
+                        return;
+                }
+                module.wakeAt = Clock() + (int64_t)std::max(args[0].of.i32, 0) * 1000000;
+                module.pauseResult = results;
+                continuation->env = &module;
+                continuation->callback = [](void * env)
+                {
+                        WasmModule & paused = *(WasmModule *)env;
+                        bool ready = Clock() >= paused.wakeAt || !paused.queued.empty();
+                        if (ready)
+                        {
+                                *paused.pauseResult = I32((int32_t)paused.queued.size());
+                        }
+                        return ready;
+                };
+        }
+
+        wasm_trap_t * NextEvent(void * env, wasmtime_caller_t *, const wasmtime_val_t *, size_t, wasmtime_val_t * results, size_t)
+        {
+                WasmModule & module = *(WasmModule *)env;
+                if (module.queued.empty())
+                {
+                        results[0] = I32(-1);
+                        return nullptr;
+                }
+                QueuedEvent next = std::move(module.queued.front());
+                module.queued.erase(module.queued.begin());
+                std::string packed = "\x95\xD3";
+                Big(packed, (uint64_t)(int64_t)next.channel, 8);
+                packed += '\xDB';
+                Big(packed, next.name.size(), 4);
+                packed += next.name;
+                packed += '\xC6';
+                Big(packed, next.payload.size(), 4);
+                packed += next.payload;
+                packed += '\xD3';
+                Big(packed, (uint64_t)(int64_t)next.source, 8);
+                packed += next.raw ? '\xC3' : '\xC2';
+                results[0] = I32(Result(*module.runtime, std::move(packed)));
+                return nullptr;
+        }
+
         wasm_trap_t * OutOfMemory(void * env, wasmtime_caller_t *, const wasmtime_val_t *, size_t, wasmtime_val_t *, size_t)
         {
                 ((WasmModule *)env)->outOfMemory = true;
@@ -767,18 +826,11 @@ namespace
                 {
                         const ProcessResult & done = process->result;
                         std::string packed = "\x95";
-                        auto big = [&](uint64_t value, int size)
-                        {
-                                for (int shift = (size - 1) * 8; shift >= 0; shift -= 8)
-                                {
-                                        packed += (char)(value >> shift);
-                                }
-                        };
                         packed += done.started ? '\xC3' : '\xC2';
                         packed += '\xD3';
-                        big((uint64_t)(int64_t)done.exitCode, 8);
+                        Big(packed, (uint64_t)(int64_t)done.exitCode, 8);
                         packed += '\xDB';
-                        big(done.output.size(), 4);
+                        Big(packed, done.output.size(), 4);
                         packed += done.output;
                         packed += done.truncated ? '\xC3' : '\xC2';
                         packed += done.timedOut ? '\xC3' : '\xC2';
@@ -825,6 +877,7 @@ namespace
                 { "kept", { WASM_I32 }, { WASM_I64 }, Kept },
                 { "random", { WASM_I32, WASM_I32 }, { WASM_I32 }, Random },
                 { "clock", { WASM_I32 }, { WASM_I64 }, ClockMs },
+                { "next_event", {}, { WASM_I32 }, NextEvent },
         };
 }
 
@@ -907,7 +960,11 @@ uint32_t WasmModule::Stage(std::string_view bytes, size_t & used)
 
 void WasmModule::Free(uint32_t at, size_t size)
 {
-        if (at)
+        if (at && waiting)
+        {
+                laterFrees.emplace_back(at, size);
+        }
+        else if (at)
         {
                 wasmtime_val_t args[2] = { I32((int32_t)at), I32((int32_t)std::max<size_t>(size, 1)) };
                 Call(release, args, 2, nullptr, 0, "__engine_free", false);
@@ -918,7 +975,7 @@ void WasmModule::Free(uint32_t at, size_t size)
 bool WasmModule::Call(const wasmtime_func_t & function, const wasmtime_val_t * args, size_t count, wasmtime_val_t * results, size_t resultCount, const char * what, bool start)
 {
         WasmScriptRuntime & owner = *runtime;
-        if (faulted || gone || owner.condemned)
+        if (faulted || gone || owner.condemned || waiting)
         {
                 return false;
         }
@@ -935,14 +992,77 @@ bool WasmModule::Call(const wasmtime_func_t & function, const wasmtime_val_t * a
         }
         owner.calls++;
         depth++;
+        bool outerPausable = std::exchange(pausable, !start && depth == 1 && resultCount == 0);
+        bool mayPause = pausable;
         wasm_trap_t * trap = nullptr;
-        wasmtime_error_t * failed = wasmtime_func_call(wasmtime_store_context(store), &function, args, count, results, resultCount, &trap);
+        wasmtime_error_t * failed = nullptr;
+        if (mayPause)
+        {
+                waitingArgs.assign(args, args + count);
+                waitingTrap = nullptr;
+                waitingFailed = nullptr;
+        }
+        wasmtime_call_future_t * future = wasmtime_func_call_async(wasmtime_store_context(store), &function, mayPause ? waitingArgs.data() : args, count, results, resultCount, mayPause ? &waitingTrap : &trap, mayPause ? &waitingFailed : &failed);
+        bool done = wasmtime_call_future_poll(future);
+        pausable = outerPausable;
         depth--;
         owner.calls--;
         if (outer)
         {
                 owner.deadline = INT64_MAX;
         }
+        if (!done)
+        {
+                waiting = future;
+                waitingWhat = what;
+                return true;
+        }
+        wasmtime_call_future_delete(future);
+        return mayPause ? Settle(waitingFailed, waitingTrap, what) : Settle(failed, trap, what);
+}
+
+bool WasmModule::Resume()
+{
+        WasmScriptRuntime & owner = *runtime;
+        bool outer = owner.calls == 0;
+        if (outer)
+        {
+                owner.budgetMs = owner.info.callMs;
+                owner.deadline = Clock() + (int64_t)owner.budgetMs * 1000000;
+        }
+        limit = owner.Spare(this);
+        Limit(store, limit);
+        owner.calls++;
+        depth++;
+        pausable = true;
+        bool done = wasmtime_call_future_poll(waiting);
+        pausable = false;
+        depth--;
+        owner.calls--;
+        if (outer)
+        {
+                owner.deadline = INT64_MAX;
+        }
+        if (!done)
+        {
+                return true;
+        }
+        wasmtime_call_future_delete(waiting);
+        waiting = nullptr;
+        waitingArgs.clear();
+        bool settled = Settle(waitingFailed, waitingTrap, waitingWhat);
+        std::vector<std::pair<uint32_t, size_t>> frees;
+        frees.swap(laterFrees);
+        for (const auto & [at, size] : frees)
+        {
+                Free(at, size);
+        }
+        return settled;
+}
+
+bool WasmModule::Settle(wasmtime_error_t * failed, wasm_trap_t * trap, const std::string & what)
+{
+        WasmScriptRuntime & owner = *runtime;
         if (!failed && !trap)
         {
                 return true;
@@ -956,7 +1076,12 @@ bool WasmModule::Call(const wasmtime_func_t & function, const wasmtime_val_t * a
                 wasmtime_context_t * context = wasmtime_store_context(store);
                 wasmtime_val_t pointer{};
                 wasm_trap_t * recordTrap = nullptr;
-                wasmtime_error_t * recordFailed = wasmtime_func_call(context, &bloodTrap, nullptr, 0, &pointer, 1, &recordTrap);
+                wasmtime_error_t * recordFailed = nullptr;
+                wasmtime_call_future_t * record = wasmtime_func_call_async(context, &bloodTrap, nullptr, 0, &pointer, 1, &recordTrap, &recordFailed);
+                while (!wasmtime_call_future_poll(record))
+                {
+                }
+                wasmtime_call_future_delete(record);
                 uint32_t kind = 0;
                 if (!recordFailed && !recordTrap && U32(pointer) + 16 <= wasmtime_memory_data_size(context, &memory))
                 {
@@ -1116,6 +1241,13 @@ void WasmScriptRuntime::Destroy(WasmModule & module)
         module.listening.clear();
         Lines(module.stdio, true, *this);
         module.gone = true;
+        if (module.waiting)
+        {
+                wasmtime_call_future_delete(module.waiting);
+                module.waiting = nullptr;
+        }
+        module.queued.clear();
+        module.laterFrees.clear();
         if (module.linker)
         {
                 wasmtime_linker_delete(module.linker);
@@ -1155,12 +1287,21 @@ bool WasmScriptRuntime::Instantiate(const std::shared_ptr<WasmModule> & module)
                         failed = failed ? failed : wasmtime_linker_define_func(module->linker, space, strlen(space), IMPORTS[i].name, strlen(IMPORTS[i].name), types[i], IMPORTS[i].callback, module.get(), nullptr);
                 }
         }
+        static wasm_functype_t * pauseType = FunctionType({ WASM_I32 }, { WASM_I32 });
+        for (const char * space : { "engine", "env" })
+        {
+                failed = failed ? failed : wasmtime_linker_define_async_func(module->linker, space, strlen(space), "pause", 5, pauseType, Pause, module.get(), nullptr);
+        }
         failed = failed ? failed : wasmtime_linker_define_func(module->linker, "wasi_snapshot_preview1", 22, "fd_write", 8, FdWriteType(), ModuleFdWrite, module.get(), nullptr);
         wasm_trap_t * trap = nullptr;
         if (!failed)
         {
                 deadline = Clock() + (int64_t)info.startMs * 1000000;
-                failed = wasmtime_linker_instantiate(module->linker, context, module->module, &module->instance, &trap);
+                wasmtime_call_future_t * made = wasmtime_linker_instantiate_async(module->linker, context, module->module, &module->instance, &trap, &failed);
+                while (!wasmtime_call_future_poll(made))
+                {
+                }
+                wasmtime_call_future_delete(made);
                 deadline = INT64_MAX;
         }
         if (failed || trap)
@@ -1360,8 +1501,37 @@ void WasmScriptRuntime::Tick(uint64_t now)
         std::vector<std::shared_ptr<WasmModule>> targets = modules;
         for (const auto & module : targets)
         {
-                wasmtime_val_t args[1] = { I64((int64_t)now) };
-                module->Call(module->tick, args, 1, nullptr, 0, "a tick", false);
+                if (module->waiting && (Clock() >= module->wakeAt || !module->queued.empty()))
+                {
+                        module->Resume();
+                }
+                while (!module->waiting && !module->faulted && !module->queued.empty())
+                {
+                        QueuedEvent next = std::move(module->queued.front());
+                        module->queued.erase(module->queued.begin());
+                        Deliver(module, next.channel, next.name, next.payload, next.source, next.raw);
+                }
+                if (!module->waiting)
+                {
+                        wasmtime_val_t args[1] = { I64((int64_t)now) };
+                        module->Call(module->tick, args, 1, nullptr, 0, "a tick", false);
+                }
+        }
+}
+
+void WasmScriptRuntime::Deliver(const std::shared_ptr<WasmModule> & module, int channel, std::string_view event, std::string_view payload, int source, bool raw)
+{
+        if (module->waiting)
+        {
+                module->queued.push_back(QueuedEvent{ channel, std::string(event), std::string(payload), source, raw });
+                return;
+        }
+        size_t used = 0;
+        Placed named(*module, event, used), bytes(*module, payload, used);
+        if (named.at && bytes.at)
+        {
+                wasmtime_val_t args[7] = { I32((int32_t)channel), I32((int32_t)named.at), I32((int32_t)event.size()), I32((int32_t)bytes.at), I32((int32_t)payload.size()), I32(source), I32(raw ? 1 : 0) };
+                module->Call(module->event, args, 7, nullptr, 0, ("event " + std::string(event)).c_str(), false);
         }
 }
 
@@ -1371,16 +1541,9 @@ void WasmScriptRuntime::TriggerEvent(ScriptChannel channel, std::string_view eve
         std::vector<std::shared_ptr<WasmModule>> targets = modules;
         for (const auto & module : targets)
         {
-                if (!module->listening.count(key))
+                if (module->listening.count(key))
                 {
-                        continue;
-                }
-                size_t used = 0;
-                Placed named(*module, event, used), bytes(*module, payload, used);
-                if (named.at && bytes.at)
-                {
-                        wasmtime_val_t args[7] = { I32((int32_t)channel), I32((int32_t)named.at), I32((int32_t)event.size()), I32((int32_t)bytes.at), I32((int32_t)payload.size()), I32(source), I32(raw ? 1 : 0) };
-                        module->Call(module->event, args, 7, nullptr, 0, ("event " + std::string(event)).c_str(), false);
+                        Deliver(module, (int)channel, event, payload, source, raw);
                 }
         }
 }
@@ -1391,8 +1554,14 @@ int WasmScriptRuntime::CallRef(std::string_view event, std::string_view payload,
         const char * caller = g_host->ExportCaller(&callerSize);
         std::string callerName(caller ? caller : "", caller ? callerSize : 0);
         std::vector<std::shared_ptr<WasmModule>> targets = modules;
+        bool waited = false;
         for (const auto & module : targets)
         {
+                if (module->waiting)
+                {
+                        waited = true;
+                        continue;
+                }
                 std::string outer;
                 outer.swap(reply);
                 bool outerReplied = replied;
@@ -1432,6 +1601,12 @@ int WasmScriptRuntime::CallRef(std::string_view event, std::string_view payload,
                 sink(context, answer.data(), answer.size());
                 return 1;
         }
+        if (waited)
+        {
+                std::string why = name + " is waiting inside a handler and takes no calls until it resumes";
+                sink(context, why.data(), why.size());
+                return 2;
+        }
         return 0;
 }
 
@@ -1455,7 +1630,11 @@ int WasmScriptRuntime::Handlers()
         for (const auto & module : modules)
         {
                 wasmtime_val_t results[1] = {};
-                if (module->Call(module->handlers, nullptr, 0, results, 1, "__engine_handlers", false))
+                if (module->waiting)
+                {
+                        total++;
+                }
+                else if (module->Call(module->handlers, nullptr, 0, results, 1, "__engine_handlers", false))
                 {
                         total += results[0].of.i32;
                 }

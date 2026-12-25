@@ -605,9 +605,7 @@ pub fn run_start<R: std.Storable + ?Discard>(f: () -> R from { f }) needs { Host
         }
 }
 
-pub fn run_event<R: std.Storable + ?Discard>(channel: i32, name_bytes: [u8], payload: [u8], source: i32, raw_flag: i32, f: (mut R, Event) -> () from { f }) needs { Host } {
-        let name = std.text.from_utf8_lossy(name_bytes)
-        let raw = raw_flag != 0
+priv fn collect(channel: i32, name: str, payload: [u8], source: i32, raw: bool) -> Vec<Event> needs { Host } {
         let events = Vec.new<Event>()
         if channel == 0 && !raw && name == "@rpc" {
                 let message = unpack_args(payload)
@@ -809,6 +807,11 @@ pub fn run_event<R: std.Storable + ?Discard>(channel: i32, name_bytes: [u8], pay
                         }
                 }
         }
+        events
+}
+
+pub fn run_event<R: std.Storable + ?Discard>(channel: i32, name: [u8], payload: [u8], source: i32, raw: i32, f: (mut R, Event) -> () from { f }) needs { Host } {
+        let events = collect(channel, std.text.from_utf8_lossy(name), payload, source, raw != 0)
         hand<R>(move events, f)
 }
 
@@ -959,6 +962,39 @@ pub fn add_job(process: bool, host: i32) -> u64 needs { Host } {
         id
 }
 
+priv fn jobs_done(workers: [(i32, u64)], processes: [(i32, u64)]) -> Vec<Event> needs { Host } {
+        let events = Vec.new<Event>()
+        for job in workers {
+                let size = Host.worker_poll(job.0)
+                if size == -3 {
+                        continue
+                }
+                drop_job(false, job.0)
+                if size >= 0 {
+                        events.push(answered(job.1, true, .Bytes(take_bytes(size)), "", ""))
+                } else if size == -2 {
+                        events.push(answered(job.1, false, .Nil, "not-found", "the worker is gone"))
+                } else {
+                        events.push(answered(job.1, false, .Nil, "error", host_error()))
+                }
+        }
+        for job in processes {
+                let size = Host.process_poll(job.0)
+                if size == -3 {
+                        continue
+                }
+                drop_job(true, job.0)
+                let fields = if size >= 0 { unpack_args(take_bytes(size)) } else { Vec.new<Value>() }
+                let result = if fields.len() == 5 {
+                        ProcessResult { started: fields[0].as_bool(), exit_code: fields[1].as_int_or(-1), output: fields[2].as_text(), truncated: fields[3].as_bool(), timed_out: fields[4].as_bool() }
+                } else {
+                        ProcessResult { started: false, exit_code: -1, output: "", truncated: false, timed_out: false }
+                }
+                events.push(.Process { id: job.1, result })
+        }
+        events
+}
+
 pub fn run_tick<R: std.Storable + ?Discard>(now_signed: i64, f: (mut R, Event) -> () from { f }) needs { Host } {
         let now = now_signed.to_u64()
         let delta: u64 = 0
@@ -1014,33 +1050,8 @@ pub fn run_tick<R: std.Storable + ?Discard>(now_signed: i64, f: (mut R, Event) -
         for id in ticks {
                 events.push(.Tick { id, dt: delta })
         }
-        for job in workers {
-                let size = Host.worker_poll(job.0)
-                if size == -3 {
-                        continue
-                }
-                drop_job(false, job.0)
-                if size >= 0 {
-                        events.push(answered(job.1, true, .Bytes(take_bytes(size)), "", ""))
-                } else if size == -2 {
-                        events.push(answered(job.1, false, .Nil, "not-found", "the worker is gone"))
-                } else {
-                        events.push(answered(job.1, false, .Nil, "error", host_error()))
-                }
-        }
-        for job in processes {
-                let size = Host.process_poll(job.0)
-                if size == -3 {
-                        continue
-                }
-                drop_job(true, job.0)
-                let fields = if size >= 0 { unpack_args(take_bytes(size)) } else { Vec.new<Value>() }
-                let result = if fields.len() == 5 {
-                        ProcessResult { started: fields[0].as_bool(), exit_code: fields[1].as_int_or(-1), output: fields[2].as_text(), truncated: fields[3].as_bool(), timed_out: fields[4].as_bool() }
-                } else {
-                        ProcessResult { started: false, exit_code: -1, output: "", truncated: false, timed_out: false }
-                }
-                events.push(.Process { id: job.1, result })
+        for e in move jobs_done(workers, processes) {
+                events.push(move e)
         }
         hand<R>(move events, f)
         for q in move queued {
@@ -1060,6 +1071,87 @@ pub fn run_tick<R: std.Storable + ?Discard>(now_signed: i64, f: (mut R, Event) -
                         promise_put(pid, .Forward { target: move target })
                 } else {
                         finish(target, true, given ?? .Nil)
+                }
+        }
+}
+
+priv fn drain() -> Vec<Event> needs { Host } {
+        let events = Vec.new<Event>()
+        loop {
+                let size = Host.next_event()
+                if size < 0 {
+                        break
+                }
+                let fields = unpack_args(take_bytes(size))
+                for e in move collect(args_at(fields, 0).as_int().to_i32(), args_at(fields, 1).as_text(), args_at(fields, 2).as_bytes(), args_at(fields, 3).as_int().to_i32(), args_at(fields, 4).as_bool()) {
+                        events.push(move e)
+                }
+        }
+        events
+}
+
+priv fn event_id(e: Event) -> Option<u64> {
+        match e {
+                .Answered { id, .. } | .Http { id, .. } | .Process { id, .. } | .Waited { id, .. } | .Timer { id } => .Some(id),
+                _ => .None,
+        }
+}
+
+pub fn wait(ms: u64) needs { Host } {
+        let until = Host.clock(0) + ms.to_i64()
+        loop {
+                let left = until - Host.clock(0)
+                if left <= 0 {
+                        break
+                }
+                if Host.pause(std.num.min(left, 2147483647).to_i32()) < 0 {
+                        break
+                }
+                for e in move drain() {
+                        ready(move e)
+                }
+        }
+}
+
+pub fn await(id: u64, timeout_ms: u64) -> Option<Event> needs { Host } {
+        let until = Host.clock(0) + timeout_ms.to_i64()
+        loop {
+                let found: Option<Event> = .None
+                let workers = Vec.new<(i32, u64)>()
+                let processes = Vec.new<(i32, u64)>()
+                {
+                        let h = Host.kept(0)
+                        let s = std.hot.box_take<Sdk>(h)
+                        defer { std.hot.box_put<Sdk>(h, move s) }
+                        for t in s.timers {
+                                if t.due is .Later { event } && event_id(event) == .Some(id) {
+                                        found = .Some(event.clone())
+                                }
+                        }
+                        s.timers.retain { t => !(t.due is .Later { event } && event_id(event) == .Some(id)) }
+                        workers = s.workers.clone()
+                        processes = s.processes.clone()
+                }
+                for e in move jobs_done(workers, processes) {
+                        if event_id(e) == .Some(id) {
+                                found = .Some(move e)
+                        } else {
+                                ready(move e)
+                        }
+                }
+                for e in move drain() {
+                        if event_id(e) == .Some(id) {
+                                found = .Some(move e)
+                        } else {
+                                ready(move e)
+                        }
+                }
+                if found is .Some(_) {
+                        return found
+                }
+                let left = until - Host.clock(0)
+                if left <= 0 || Host.pause(std.num.min(left, 50).to_i32()) < 0 {
+                        return Option.None
                 }
         }
 }

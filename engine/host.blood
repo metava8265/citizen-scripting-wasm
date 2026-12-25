@@ -29,6 +29,8 @@ pub extern service Host {
         fn kept(slot: i32) -> u64 = "kept";
         fn random(mut buffer: [u8]) -> i32 = "random";
         fn clock(realtime: i32) -> i64 = "clock";
+        fn pause(ms: i32) -> i32 = "pause";
+        fn next_event() -> i32 = "next_event";
         fn blood_alloc(size: u32, align: u32) -> u32 = "blood_alloc";
         fn blood_free(at: u32, size: u32) -> () = "blood_free";
 }
