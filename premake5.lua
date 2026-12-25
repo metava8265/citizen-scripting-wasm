@@ -33,7 +33,7 @@ project "citizen-scripting-wasm"
         filter "configurations:Release"
                 optimize "On"
         filter {}
-        postbuildcommands {
+        prebuildcommands {
                 '{RMDIR} "%{cfg.buildtarget.directory}/game"',
                 '{MKDIR} "%{cfg.buildtarget.directory}/game/cpp"',
                 '{MKDIR} "%{cfg.buildtarget.directory}/game/blood"',
@@ -43,9 +43,11 @@ project "citizen-scripting-wasm"
         local install = _OPTIONS["install"]
         if install then
                 install = path.getabsolute((install:gsub("^~", os.getenv("HOME") or "~")))
-                postbuildcommands {
+                prebuildcommands {
                         ('mkdir -p "%s"'):format(install),
-                        ('cp "%%{cfg.buildtarget.abspath}" "%s/libwasm.so.new" && mv -f "%s/libwasm.so.new" "%s/libwasm.so"'):format(install, install, install),
                         ('rm -rf "%s/game.new" && cp -r "%%{cfg.buildtarget.directory}/game" "%s/game.new" && rm -rf "%s/game" && mv "%s/game.new" "%s/game"'):format(install, install, install, install, install),
+                }
+                postbuildcommands {
+                        ('cp "%%{cfg.buildtarget.abspath}" "%s/libwasm.so.new" && mv -f "%s/libwasm.so.new" "%s/libwasm.so"'):format(install, install, install),
                 }
         end

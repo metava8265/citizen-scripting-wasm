@@ -567,7 +567,6 @@ struct WasmModule
         bool faulted = false;
         bool gone = false;
 
-        std::string BloodTrap(const std::string & why);
         uint32_t Copy(std::string_view bytes);
         uint32_t Stage(std::string_view bytes, size_t & used);
         void Free(uint32_t at, size_t size);

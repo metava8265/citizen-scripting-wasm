@@ -68,10 +68,6 @@ priv fn add_limited(call: bool, name: str, notify: bool) needs { Host } {
         }
 }
 
-priv fn limit_value(limit: Option<RateLimit>) -> (Value, Value, bool) {
-        if limit is .Some(l) { (.Float(l.per_second), Value.maybe_float(l.burst), l.notify) } else { (.Nil, .Nil, false) }
-}
-
 priv fn event_limit(name: str, limit: Option<RateLimit>) needs { Host } {
         if limit is .Some(l) {
                 let _ = service("events.limit", [.Text(name.clone()), .Float(l.per_second), Value.maybe_float(l.burst), .Bool(l.notify)])
@@ -195,23 +191,21 @@ pub fn notify(target: i32, text: str) -> bool needs { Host } {
         }
 }
 
-priv fn add_rpc(name: str, raw: bool) needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
-        s.rpcs.push((name.clone(), raw))
-}
-
 priv fn register_rpc(name: str, raw: bool, limit: Option<RateLimit>) -> bool needs { Host } {
         if rpc_raw(name) is .Some(_) {
                 return set_error("exists")
         }
-        let (per_second, burst, notify) = limit_value(limit)
+        let (per_second, burst, notify) = if limit is .Some(l) { (Value.Float(l.per_second), Value.maybe_float(l.burst), l.notify) } else { (Value.Nil, Value.Nil, false) }
         let registered = ask_service("rpc.register", [.Text(name.clone()), .Bool(raw), per_second, burst, .Bool(notify)]) ?? .Nil
         if !registered.as_bool() {
                 return set_error("exists")
         }
-        add_rpc(name, raw)
+        {
+                let h = Host.kept(0)
+                let s = std.hot.box_take<Sdk>(h)
+                defer { std.hot.box_put<Sdk>(h, move s) }
+                s.rpcs.push((name.clone(), raw))
+        }
         if limit is .Some(l) {
                 add_limited(true, name, l.notify)
         }
@@ -227,19 +221,19 @@ pub fn on_call_raw(name: str, limit: Option<RateLimit>) -> bool needs { Host } {
         register_rpc(name, true, limit)
 }
 
-priv fn drop_rpc(name: str) -> bool needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
-        s.limited.retain { l => !(l.0 && l.1 == name) }
-        let before = s.rpcs.len()
-        s.rpcs.retain { r => r.0 != name }
-        s.rpcs.len() != before
-}
-
 pub fn off_call(name: str) -> bool needs { Host } {
         let removed = ask_service("rpc.unregister", [.Text(name.clone())]) ?? .Nil
-        drop_rpc(name) && removed.as_bool()
+        let dropped = false
+        {
+                let h = Host.kept(0)
+                let s = std.hot.box_take<Sdk>(h)
+                defer { std.hot.box_put<Sdk>(h, move s) }
+                s.limited.retain { l => !(l.0 && l.1 == name) }
+                let before = s.rpcs.len()
+                s.rpcs.retain { r => r.0 != name }
+                dropped = s.rpcs.len() != before
+        }
+        dropped && removed.as_bool()
 }
 
 priv fn rpc_start(which: str, move head: Vec<Value>, payload: [u8]) -> u64 needs { Host } {
@@ -350,13 +344,10 @@ pub fn get_resource_state(name: str) -> Option<str> needs { Host } {
         Option.None
 }
 
-priv fn own_path(path: str) -> bool {
-        let bytes = std.bytes.of_str(path)
-        bytes.len() > 0 && bytes[0] != '/' && bytes[0] != '@' && !(bytes.len() > 1 && bytes[1] == ':') && !std.text.contains(path, "..")
-}
-
 pub fn read_resource_file(path: str) -> Option<Vec<u8>> needs { Host } {
-        let size = if own_path(path) { Host.read_file(path) } else { -1 }
+        let bytes = std.bytes.of_str(path)
+        let own = bytes.len() > 0 && bytes[0] != '/' && bytes[0] != '@' && !(bytes.len() > 1 && bytes[1] == ':') && !std.text.contains(path, "..")
+        let size = if own { Host.read_file(path) } else { -1 }
         if size < 0 {
                 return missing<Vec<u8>>("not-found")
         }
@@ -523,12 +514,11 @@ pub fn get_entity_model(id: i64) -> Option<u32> needs { Host } {
         found(ask("entities", "model", [.Int(id)]).as_int().to_u32())
 }
 
-const TYPES: [str; 9] = ["", "object", "vehicle", "ped", "blip", "marker", "checkpoint", "label", "pickup"]
-
 pub fn get_entity_type(id: i64) -> Option<str> needs { Host } {
         let kind = ask("entities", "kind", [.Int(id)]).as_int()
+        let types: [str; 9] = ["", "object", "vehicle", "ped", "blip", "marker", "checkpoint", "label", "pickup"]
         if kind > 0 && kind < 9 {
-                return found(TYPES[kind.to_u64()].clone())
+                return found(types[kind.to_u64()].clone())
         }
         missing<str>("not-found")
 }
@@ -1039,43 +1029,25 @@ pub fn on_meta_change(filter: MetaFilter) -> u64 needs { Host } {
         listen(0, false, "@state", .Meta { scope: filter.scope.clone(), key: filter.key.clone(), target: filter.target })
 }
 
-priv fn command_key(name: str) -> str {
+pub fn register_command(name: str, help: str) -> Option<u64> needs { Host } {
         let bytes = std.bytes.of_str(name)
         let start: u64 = 0
         while start < bytes.len() && bytes[start] == '/' {
                 start = start + 1
         }
-        std.text.lower(std.text.from_utf8_lossy(bytes[start..]))
-}
-
-priv fn command_listener(key: str) -> Option<u64> needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
-        for c in s.commands {
-                if c.key == key {
-                        return .Some(c.listener)
+        let key = std.text.lower(std.text.from_utf8_lossy(bytes[start..]))
+        let existing: Option<u64> = .None
+        {
+                let h = Host.kept(0)
+                let s = std.hot.box_take<Sdk>(h)
+                defer { std.hot.box_put<Sdk>(h, move s) }
+                for c in s.commands {
+                        if c.key == key {
+                                existing = .Some(c.listener)
+                        }
                 }
         }
-        Option.None
-}
-
-priv fn add_command(key: str, listener: u64, id: u64) needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
-        for c in mut s.commands {
-                if c.key == key {
-                        c.ids.push(id)
-                        return
-                }
-        }
-        s.commands.push(Command { key: key.clone(), listener, ids: [id] })
-}
-
-pub fn register_command(name: str, help: str) -> Option<u64> needs { Host } {
-        let key = command_key(name)
-        let listener = if command_listener(key) is .Some(l) {
+        let listener = if existing is .Some(l) {
                 l
         } else {
                 if !ask("commands", "add", [.Text(key.clone()), .Text(help.clone()), .Bool(true)]).as_bool() {
@@ -1084,28 +1056,40 @@ pub fn register_command(name: str, help: str) -> Option<u64> needs { Host } {
                 listen(0, false, heard("command:$key"), .Command { key: key.clone() })
         }
         let id = next_id()
-        add_command(key, listener, id)
+        {
+                let h = Host.kept(0)
+                let s = std.hot.box_take<Sdk>(h)
+                defer { std.hot.box_put<Sdk>(h, move s) }
+                let added = false
+                for c in mut s.commands {
+                        if c.key == key {
+                                c.ids.push(id)
+                                added = true
+                        }
+                }
+                if !added {
+                        s.commands.push(Command { key: key.clone(), listener, ids: [id] })
+                }
+        }
         .Some(id)
 }
 
-priv fn drop_command(id: u64) -> Option<(str, u64, bool)> needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
-        let result: Option<(str, u64, bool)> = .None
-        for c in mut s.commands {
-                let before = c.ids.len()
-                c.ids.retain { i => i != id }
-                if c.ids.len() != before {
-                        result = .Some((c.key.clone(), c.listener, c.ids.len() == 0))
-                }
-        }
-        s.commands.retain { c => c.ids.len() > 0 }
-        result
-}
-
 pub fn unregister_command(id: u64) -> bool needs { Host } {
-        let .Some(gone) = drop_command(id) else { return false }
+        let dropped: Option<(str, u64, bool)> = .None
+        {
+                let h = Host.kept(0)
+                let s = std.hot.box_take<Sdk>(h)
+                defer { std.hot.box_put<Sdk>(h, move s) }
+                for c in mut s.commands {
+                        let before = c.ids.len()
+                        c.ids.retain { i => i != id }
+                        if c.ids.len() != before {
+                                dropped = .Some((c.key.clone(), c.listener, c.ids.len() == 0))
+                        }
+                }
+                s.commands.retain { c => c.ids.len() > 0 }
+        }
+        let .Some(gone) = dropped else { return false }
         if gone.2 {
                 let _ = unlisten(gone.1)
                 let _ = native("commands", "remove", [.Text(gone.0.clone())])
@@ -1135,12 +1119,10 @@ priv fn own_resource(resource: str) -> bool needs { Host } {
         resource == get_resource_name()
 }
 
-const SELF_CALL: str = "a Blood resource can't call its own exports: its state is in use by the handler that calls"
-
 pub fn call_export(resource: str, name: str, args: [Value]) -> Answer needs { Host } {
         if own_resource(resource) {
                 let _ = set_error("busy")
-                return Answer { ok: false, value: .Nil, code: "busy", message: SELF_CALL }
+                return Answer { ok: false, value: .Nil, code: "busy", message: "a Blood resource can't call its own exports and wait for the answer, because its state is in use by the handler that calls: use call_export_async" }
         }
         if invoke(resource, name, args) is .Some(value) {
                 return Answer { ok: true, value, code: "", message: "" }
@@ -1151,8 +1133,11 @@ pub fn call_export(resource: str, name: str, args: [Value]) -> Answer needs { Ho
 pub fn call_export_async(resource: str, name: str, args: [Value]) -> u64 needs { Host } {
         let id = next_id()
         if own_resource(resource) {
-                let _ = set_error("busy")
-                ready(answered(id, false, .Nil, "busy", SELF_CALL))
+                if !exported(name) {
+                        ready(answered(id, false, .Nil, "not-found", "$resource has no export named $name"))
+                        return id
+                }
+                let _ = schedule(0, false, .Queued { target: .Answer { id }, event: .Export { name: name.clone(), args: args.to_vec(), caller: resource.clone() }, caller: resource.clone() })
                 return id
         }
         let .Some(value) = invoke(resource, name, args) else {

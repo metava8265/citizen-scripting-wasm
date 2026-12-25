@@ -56,10 +56,16 @@ pub enum Hearing {
 
 pub struct Listener { id: u64, channel: i32, raw: bool, name: str, hearing: Hearing }
 
+pub enum Target {
+        Promise { id: u64 },
+        Answer { id: u64 },
+}
+
 pub enum Due {
         User,
         Expire { wait: u64 },
         Later { event: Event },
+        Queued { target: Target, event: Event, caller: str },
 }
 
 pub struct Timer { id: u64, at: u64, ms: u64, repeats: bool, turn: u64, due: Due }
@@ -77,6 +83,7 @@ pub struct Wait { host: i64, kind: Pending, event: u64 }
 pub enum Promise {
         Rpc { call: i64, raw: bool, name: str },
         Export { resolve: Value, reject: Value, settled: Option<(bool, Value)> },
+        Forward { target: Target },
 }
 
 pub struct Promised { id: u64, promise: Promise }
@@ -137,58 +144,50 @@ priv fn same_key(l: Listener, channel: i32, raw: bool, name: str) -> bool {
         l.channel == channel && l.raw == raw && l.name == name
 }
 
-priv fn add_listener(move l: Listener) -> bool needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
-        let seen = false
-        for other in s.listeners {
-                if same_key(other, l.channel, l.raw, l.name) {
-                        seen = true
-                }
-        }
-        s.listeners.push(move l)
-        !seen
-}
-
 pub fn listen(channel: i32, raw: bool, name: str, move hearing: Hearing) -> u64 needs { Host } {
         let id = next_id()
-        if add_listener(Listener { id, channel, raw, name: name.clone(), hearing: move hearing }) {
+        let seen = false
+        {
+                let h = Host.kept(0)
+                let s = std.hot.box_take<Sdk>(h)
+                defer { std.hot.box_put<Sdk>(h, move s) }
+                for other in s.listeners {
+                        if same_key(other, channel, raw, name) {
+                                seen = true
+                        }
+                }
+                s.listeners.push(Listener { id, channel, raw, name: name.clone(), hearing: move hearing })
+        }
+        if !seen {
                 Host.listen(channel, flag(raw), name, 1)
         }
         id
 }
 
-priv fn remove_listener(id: u64) -> Option<(i32, bool, str, bool)> needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
-        let at: u64 = s.listeners.len()
-        for i in 0..s.listeners.len() {
-                if s.listeners[i].id == id {
-                        at = i
-                }
-        }
-        if at == s.listeners.len() {
-                return Option.None
-        }
-        let channel = s.listeners[at].channel
-        let raw = s.listeners[at].raw
-        let name = s.listeners[at].name.clone()
-        s.listeners.retain { l => l.id != id }
-        let still = false
-        for other in s.listeners {
-                if same_key(other, channel, raw, name) {
-                        still = true
-                }
-        }
-        .Some((channel, raw, name, still))
-}
-
 pub fn unlisten(id: u64) -> bool needs { Host } {
-        let .Some(found) = remove_listener(id) else { return false }
-        if !found.3 {
-                Host.listen(found.0, flag(found.1), found.2, 0)
+        let found: Option<(i32, bool, str)> = .None
+        let still = false
+        {
+                let h = Host.kept(0)
+                let s = std.hot.box_take<Sdk>(h)
+                defer { std.hot.box_put<Sdk>(h, move s) }
+                for l in s.listeners {
+                        if l.id == id {
+                                found = .Some((l.channel, l.raw, l.name.clone()))
+                        }
+                }
+                s.listeners.retain { l => l.id != id }
+                if found is .Some(f) {
+                        for other in s.listeners {
+                                if same_key(other, f.0, f.1, f.2) {
+                                        still = true
+                                }
+                        }
+                }
+        }
+        let .Some(gone) = found else { return false }
+        if !still {
+                Host.listen(gone.0, flag(gone.1), gone.2, 0)
         }
         true
 }
@@ -197,18 +196,16 @@ pub fn heard(name: str) -> str needs { Host } {
         if Host.engine_event(name) != 0 { "@$name" } else { name.clone() }
 }
 
-priv fn add_timer(id: u64, ms: u64, repeats: bool, move due: Due) needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
-        let at = s.now + ms
-        let turn = s.turn
-        s.timers.push(Timer { id, at, ms, repeats, turn, due: move due })
-}
-
 pub fn schedule(ms: u64, repeats: bool, move due: Due) -> u64 needs { Host } {
         let id = next_id()
-        add_timer(id, ms, repeats, move due)
+        {
+                let h = Host.kept(0)
+                let s = std.hot.box_take<Sdk>(h)
+                defer { std.hot.box_put<Sdk>(h, move s) }
+                let at = s.now + ms
+                let turn = s.turn
+                s.timers.push(Timer { id, at, ms, repeats, turn, due: move due })
+        }
         id
 }
 
@@ -247,35 +244,34 @@ pub fn off_tick(id: u64) -> bool needs { Host } {
         s.ticks.len() != before
 }
 
-priv fn first_hearing(name: str) -> bool needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
-        for heard in s.hearing {
-                if heard == name {
-                        return false
+pub fn hear(name: str) needs { Host } {
+        let first = true
+        {
+                let h = Host.kept(0)
+                let s = std.hot.box_take<Sdk>(h)
+                defer { std.hot.box_put<Sdk>(h, move s) }
+                for heard in s.hearing {
+                        if heard == name {
+                                first = false
+                        }
+                }
+                if first {
+                        s.hearing.push(name.clone())
                 }
         }
-        s.hearing.push(name.clone())
-        true
-}
-
-pub fn hear(name: str) needs { Host } {
-        if first_hearing(name) {
+        if first {
                 Host.listen(0, 0, name, 1)
         }
 }
 
-priv fn add_wait(host: i64, move kind: Pending, id: u64) needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
-        s.waits.push(Wait { host, kind: move kind, event: id })
-}
-
 pub fn wait_on(host: i64, move kind: Pending) -> u64 needs { Host } {
         let id = next_id()
-        add_wait(host, move kind, id)
+        {
+                let h = Host.kept(0)
+                let s = std.hot.box_take<Sdk>(h)
+                defer { std.hot.box_put<Sdk>(h, move s) }
+                s.waits.push(Wait { host, kind: move kind, event: id })
+        }
         id
 }
 
@@ -324,18 +320,17 @@ pub fn token() -> str needs { Host } {
         std.text.from_utf8_lossy(buffer.view_range(0, 16))
 }
 
-priv fn add_ref(own: str, tag: str) -> str needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
-        let until = s.now + 10000
-        s.refs.push(OwnRef { token: own.clone(), tag: tag.clone(), count: 0, until })
-        s.resource.clone()
-}
-
 pub fn make_ref(tag: str) -> Value needs { Host } {
         let own = token()
-        let resource = add_ref(own, tag)
+        let resource = ""
+        {
+                let h = Host.kept(0)
+                let s = std.hot.box_take<Sdk>(h)
+                defer { std.hot.box_put<Sdk>(h, move s) }
+                let until = s.now + 10000
+                s.refs.push(OwnRef { token: own.clone(), tag: tag.clone(), count: 0, until })
+                resource = s.resource.clone()
+        }
         .Ref("$resource:$own")
 }
 
@@ -349,28 +344,38 @@ priv fn split_ref(reference: str) -> (str, str) {
         (owner, own)
 }
 
-pub fn hold_ref(v: Value) needs { Host } {
-        if v is .Ref(reference) {
-                let parts = split_ref(reference)
-                if parts.0.len() > 0 && parts.0 != get_resource_name() {
-                        let _ = invoke(parts.0, "$$dup:${parts.1}", [])
-                }
+pub linear struct Ref { priv reference: str }
+
+priv fn foreign(reference: str) -> (str, str, bool) needs { Host } {
+        let parts = split_ref(reference)
+        let other = parts.0.len() > 0 && parts.0 != get_resource_name()
+        (parts.0, parts.1, other)
+}
+
+pub fn Ref.hold(v: Value) -> Option<Ref> needs { Host } {
+        let .Ref(reference) = v else { return Option.None }
+        let (owner, own, other) = foreign(reference)
+        if other {
+                let _ = invoke(owner, "$$dup:$own", [])
         }
+        .Some(Ref { reference: reference.clone() })
 }
 
-priv fn add_released(reference: str) needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
-        s.released.push(reference.clone())
+pub fn Ref.value(r: Ref) -> Value {
+        .Ref(r.reference.clone())
 }
 
-pub fn release_ref(v: Value) needs { Host } {
-        if v is .Ref(reference) {
-                let parts = split_ref(reference)
-                if parts.0.len() > 0 && parts.0 != get_resource_name() {
-                        add_released(reference)
-                }
+pub fn Ref.call(r: Ref, args: [Value]) -> Option<Value> needs { Host } {
+        call_ref(r.value(), args)
+}
+
+pub fn Ref.release(move r: Ref) needs { Host } {
+        let Ref { reference } = move r
+        if foreign(reference).2 {
+                let h = Host.kept(0)
+                let s = std.hot.box_take<Sdk>(h)
+                s.released.push(move reference)
+                std.hot.box_put<Sdk>(h, move s)
         }
 }
 
@@ -389,16 +394,14 @@ pub fn answer(value: Value) needs { Host } {
         s.answer = .Some(value.clone())
 }
 
-priv fn mark_later(id: u64) needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
-        s.later = .Some(id)
-}
-
 pub fn answer_later() -> u64 needs { Host } {
         let id = next_id()
-        mark_later(id)
+        {
+                let h = Host.kept(0)
+                let s = std.hot.box_take<Sdk>(h)
+                defer { std.hot.box_put<Sdk>(h, move s) }
+                s.later = .Some(id)
+        }
         id
 }
 
@@ -456,7 +459,28 @@ priv fn settle(id: u64, ok: bool, value: Value) needs { Host } {
                                 promise_put(id, .Export { resolve: resolve.clone(), reject: reject.clone(), settled: .Some((ok, value.clone())) })
                         }
                 }
+                .Forward { target } => finish(target, ok, value),
         }
+}
+
+priv fn finish(target: Target, ok: bool, value: Value) needs { Host } {
+        match target {
+                .Promise { id } => settle(id, ok, value),
+                .Answer { id } => {
+                        if ok {
+                                ready(answered(id, true, value, "", ""))
+                        } else {
+                                ready(answered(id, false, .Nil, "error", describe(value)))
+                        }
+                }
+        }
+}
+
+priv fn export_promise(pid: u64) -> Value needs { Host } {
+        promise_put(pid, .Export { resolve: .Nil, reject: .Nil, settled: .None })
+        let promise = Value.map()
+        promise.set("@promise", make_ref("@settle:$pid"))
+        promise
 }
 
 pub fn resolve(id: u64, value: Value) needs { Host } {
@@ -491,176 +515,12 @@ priv fn typed(name: str, args: [Value]) -> Option<Event> {
         Option.None
 }
 
-priv fn plain_name(name: str) -> str {
-        if std.text.starts_with(name, "@") { name[1..].clone() } else { name.clone() }
-}
-
-priv fn hearers(channel: i32, raw: bool, name: str) -> Vec<(u64, Hearing)> needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
-        s.cancelled = false
-        let out = Vec.new<(u64, Hearing)>()
-        for l in s.listeners {
-                if same_key(l, channel, raw, name) {
-                        out.push((l.id, l.hearing.clone()))
-                }
-        }
-        out
-}
-
 priv fn bag_target(bag: str, prefix: str) -> Option<i64> {
         if !std.text.starts_with(bag, prefix) || bag.len() <= prefix.len() {
                 return Option.None
         }
         let number = std.text.parse_i64(bag[prefix.len()..]) ?? 0
         .Some(number)
-}
-
-priv fn meta_event(id: u64, scope_filter: Option<str>, key_filter: Option<str>, target_filter: Option<i64>, args: [Value]) -> Option<Event> {
-        let bag = args_at(args, 0).as_text()
-        let key = args_at(args, 1).as_text()
-        let by = args_at(args, 3).as_text()
-        let scope = ""
-        let target: Option<i64> = .None
-        if bag == "global" {
-                scope = "global"
-        }
-        if bag_target(bag, "player:") is .Some(n) {
-                scope = "player"
-                target = .Some(n)
-        }
-        if bag_target(bag, "entity:") is .Some(n) {
-                scope = "entity"
-                target = .Some(n)
-        }
-        if scope.len() == 0 {
-                return Option.None
-        }
-        if scope_filter is .Some(want) && want != scope {
-                return Option.None
-        }
-        if key_filter is .Some(want) && want != key {
-                return Option.None
-        }
-        if target_filter is .Some(want) {
-                if target is .Some(have) && have == want {
-                } else {
-                        return Option.None
-                }
-        }
-        let source: Option<i32> = if bag_target(by, "player:") is .Some(n) { .Some(n.to_i32()) } else { .None }
-        .Some(.MetaChange { id, scope, target, key, value: args_at(args, 2), source })
-}
-
-priv fn command_event(key: str, args: [Value]) -> Event needs { Host } {
-        let player = args_at(args, 0).as_int().to_i32()
-        let raw = args_at(args, 2).as_text()
-        if raw.len() == 0 {
-                for word in args_at(args, 1).items() {
-                        if raw.len() > 0 {
-                                raw.push(" ")
-                        }
-                        raw.push(word.as_text())
-                }
-        }
-        let text = std.text.trim(raw)
-        let source: Option<i32> = if player > 0 { .Some(player) } else { .None }
-        let invoker = if player > 0 { get_player_name(player) ?? "" } else { "console" }
-        .Command { name: key.clone(), args: words(text), raw: text.clone(), source, invoker }
-}
-
-pub fn words(raw: str) -> Vec<str> {
-        let out = Vec.new<str>()
-        let bytes = std.bytes.of_str(raw)
-        let at: u64 = 0
-        while at < bytes.len() {
-                let c = bytes[at]
-                if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
-                        at = at + 1
-                } else if c == '"' {
-                        let end = at + 1
-                        while end < bytes.len() && bytes[end] != '"' {
-                                end = end + 1
-                        }
-                        out.push(std.text.from_utf8_lossy(bytes[at + 1..end]))
-                        at = if end < bytes.len() { end + 1 } else { bytes.len() }
-                } else {
-                        let stop = at
-                        while stop < bytes.len() && bytes[stop] != ' ' && bytes[stop] != '\t' && bytes[stop] != '\n' && bytes[stop] != '\r' {
-                                stop = stop + 1
-                        }
-                        out.push(std.text.from_utf8_lossy(bytes[at..stop]))
-                        at = stop
-                }
-        }
-        out
-}
-
-priv fn clear_expiry(wait: u64) needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
-        s.timers.retain { t => !(t.due is .Expire { wait: w } && w == wait) }
-}
-
-priv fn listened(channel: i32, name: str, payload: [u8], source: i32, raw: bool) -> Vec<Event> needs { Host } {
-        let events = Vec.new<Event>()
-        let args = if raw { Vec.new<Value>() } else { unpack_args(payload) }
-        let event_name = plain_name(name)
-        let plain_done = false
-        for hearer in hearers(channel, raw, name) {
-                let id = hearer.0
-                match hearer.1 {
-                        .Plain | .Once => {
-                                if hearer.1 is .Once {
-                                        let _ = unlisten(id)
-                                }
-                                if !plain_done {
-                                        plain_done = true
-                                        if channel == 0 && raw {
-                                                events.push(.LocalRaw { name: event_name.clone(), bytes: payload.to_vec() })
-                                        } else if channel == 0 {
-                                                events.push(.Local { name: event_name.clone(), args: args.clone() })
-                                        } else if raw {
-                                                events.push(.ClientRaw { name: event_name.clone(), player: source, bytes: payload.to_vec() })
-                                        } else {
-                                                events.push(.Client { name: event_name.clone(), player: source, args: args.clone() })
-                                        }
-                                }
-                        }
-                        .Typed => {
-                                if typed(event_name, args) is .Some(e) {
-                                        events.push(e)
-                                }
-                        }
-                        .Command { key } => events.push(command_event(key, args)),
-                        .Meta { scope, key, target } => {
-                                if meta_event(id, scope, key, target, args) is .Some(e) {
-                                        events.push(e)
-                                }
-                        }
-                        .Waiting => {
-                                let _ = unlisten(id)
-                                clear_expiry(id)
-                                events.push(.Waited { id, args: .Some(args.clone()) })
-                        }
-                }
-        }
-        events
-}
-
-priv fn is_limited(call: bool, name: str) -> bool needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
-        let found = false
-        for l in s.limited {
-                if l.0 == call && l.1 == name {
-                        found = true
-                }
-        }
-        found
 }
 
 priv fn rpc_raw(name: str) -> Option<bool> needs { Host } {
@@ -673,106 +533,6 @@ priv fn rpc_raw(name: str) -> Option<bool> needs { Host } {
                 }
         }
         Option.None
-}
-
-priv fn rpc_receive(message: [Value], source: i32) -> Vec<Event> needs { Host } {
-        let events = Vec.new<Event>()
-        if message.len() < 3 || !message[0].is_number() {
-                return events
-        }
-        let kind = message[0].as_int()
-        if kind == 2 {
-                if claim(message[1].as_int(), .Call) is .Some(id) {
-                        if message[2].as_bool() {
-                                events.push(answered(id, true, args_at(message, 4), "", ""))
-                        } else {
-                                let code = if args_at(message, 3).is_text() { args_at(message, 3).as_text() } else { "error" }
-                                let why = if message.len() > 4 { describe(message[4]) } else { "the rpc failed" }
-                                events.push(answered(id, false, .Nil, code, why))
-                        }
-                }
-                return events
-        }
-        if kind == 3 {
-                let which = message[1].as_int()
-                let name = message[2].as_text()
-                if (which == 1 || which == 2) && message.len() > 3 && is_limited(which == 2, name) {
-                        events.push(.Limited { name, player: message[3].as_int().to_i32(), call: which == 2 })
-                }
-                return events
-        }
-        if kind != 1 || message.len() < 5 || !message[2].is_text() {
-                return events
-        }
-        let name = message[2].as_text()
-        let raw = message[3].as_bool()
-        if rpc_raw(name) != .Some(raw) {
-                return events
-        }
-        let args = Vec.new<Value>()
-        for i in 5..message.len() {
-                args.push(message[i].clone())
-        }
-        if raw {
-                events.push(.CallRaw { id: message[1].as_int(), name, player: source, bytes: args_at(args, 0).as_bytes() })
-        } else {
-                events.push(.Call { id: message[1].as_int(), name, player: source, args })
-        }
-        events
-}
-
-priv fn http_collect() -> Vec<Event> needs { Host } {
-        let events = Vec.new<Event>()
-        let answers = ask_service("http.poll", [.Array(waiting(.Http))]) ?? .Nil
-        for found in answers.items() {
-                let .Some(id) = claim(found.get("id").as_int_or(-1), .Http) else { continue }
-                let headers = Vec.new<(str, str)>()
-                if found.get("headers") is .Map(pairs) {
-                        for pair in pairs {
-                                headers.push((pair.0.as_text(), pair.1.as_text()))
-                        }
-                }
-                let error: Option<str> = if found.get("error").is_text() { .Some(found.get("error").as_text()) } else { .None }
-                events.push(.Http { id, response: HttpResponse { status: found.get("status").as_int(), headers, body: found.get("body").as_bytes(), error } })
-        }
-        events
-}
-
-priv fn db_collect() -> Vec<Event> needs { Host } {
-        let events = Vec.new<Event>()
-        let answers = ask_service("db.poll", [.Array(waiting(.Job))]) ?? .Nil
-        for entry in answers.items() {
-                if entry.size() != 3 {
-                        continue
-                }
-                let .Some(id) = claim(entry.at(0).as_int_or(-1), .Job) else { continue }
-                if entry.at(1).is_text() {
-                        events.push(answered(id, false, .Nil, "error", entry.at(1).as_text()))
-                } else {
-                        events.push(answered(id, true, entry.at(2).at(0), "", ""))
-                }
-        }
-        events
-}
-
-priv fn deliver(channel: i32, name: str, payload: [u8], source: i32, raw: bool) -> Vec<Event> needs { Host } {
-        if channel == 0 && !raw && name == "@rpc" {
-                return rpc_receive(unpack_args(payload), source)
-        }
-        if channel == 0 && !raw && name == "@http" {
-                return http_collect()
-        }
-        if channel == 0 && !raw && name == "@db" {
-                return db_collect()
-        }
-        listened(channel, name, payload, source, raw)
-}
-
-priv fn was_cancelled() -> bool needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
-        s.cancelled
 }
 
 pub fn cancel_event() needs { Host } {
@@ -792,7 +552,7 @@ priv fn finish_call(id: i64, raw: bool, name: str) needs { Host } {
         }
 }
 
-priv fn hand<R: std.Storable>(move events: Vec<Event>, f: (mut R, Event) -> () from { f }) needs { Host } {
+priv fn hand<R: std.Storable + ?Discard>(move events: Vec<Event>, f: (mut R, Event) -> () from { f }) needs { Host } {
         if events.len() == 0 {
                 return
         }
@@ -806,8 +566,17 @@ priv fn hand<R: std.Storable>(move events: Vec<Event>, f: (mut R, Event) -> () f
         defer { std.hot.box_put<R>(handle, move state) }
         let first = true
         for e in move events {
-                if !first && was_cancelled() {
-                        break
+                if !first {
+                        let cancelled = false
+                        {
+                                let h = Host.kept(0)
+                                let s = std.hot.box_take<Sdk>(h)
+                                defer { std.hot.box_put<Sdk>(h, move s) }
+                                cancelled = s.cancelled
+                        }
+                        if cancelled {
+                                break
+                        }
                 }
                 first = false
                 if Host.budget() == 0 {
@@ -826,16 +595,220 @@ priv fn hand<R: std.Storable>(move events: Vec<Event>, f: (mut R, Event) -> () f
         }
 }
 
-pub fn run_start<R: std.Storable>(f: () -> R from { f }) needs { Host } {
+pub fn run_start<R: std.Storable + ?Discard>(f: () -> R from { f }) needs { Host } {
         let resource = std.text.from_utf8_lossy(take_bytes(Host.resource()))
         let now = Host.now().to_u64()
         Host.keep(0, std.hot.box_new<Sdk>(Sdk { resource, now, last_tick: 0 }))
-        let state = f()
-        Host.keep(1, std.hot.box_new<R>(move state))
+        match move std.hot.try_box_new<R>(f()) {
+                .Ok(handle) => Host.keep(1, handle),
+                .Err(state) => std.hot.box_put<R>(0, move state),
+        }
 }
 
-pub fn run_event<R: std.Storable>(channel: i32, name: [u8], payload: [u8], source: i32, raw: i32, f: (mut R, Event) -> () from { f }) needs { Host } {
-        let events = deliver(channel, std.text.from_utf8_lossy(name), payload, source, raw != 0)
+pub fn run_event<R: std.Storable + ?Discard>(channel: i32, name_bytes: [u8], payload: [u8], source: i32, raw_flag: i32, f: (mut R, Event) -> () from { f }) needs { Host } {
+        let name = std.text.from_utf8_lossy(name_bytes)
+        let raw = raw_flag != 0
+        let events = Vec.new<Event>()
+        if channel == 0 && !raw && name == "@rpc" {
+                let message = unpack_args(payload)
+                let kind = if message.len() >= 3 && message[0].is_number() { message[0].as_int() } else { 0 }
+                if kind == 2 {
+                        if claim(message[1].as_int(), .Call) is .Some(id) {
+                                if message[2].as_bool() {
+                                        events.push(answered(id, true, args_at(message, 4), "", ""))
+                                } else {
+                                        let code = if args_at(message, 3).is_text() { args_at(message, 3).as_text() } else { "error" }
+                                        let why = if message.len() > 4 { describe(message[4]) } else { "the rpc failed" }
+                                        events.push(answered(id, false, .Nil, code, why))
+                                }
+                        }
+                } else if kind == 3 {
+                        let which = message[1].as_int()
+                        let call = which == 2
+                        let limited_name = message[2].as_text()
+                        let limited = false
+                        {
+                                let h = Host.kept(0)
+                                let s = std.hot.box_take<Sdk>(h)
+                                defer { std.hot.box_put<Sdk>(h, move s) }
+                                for l in s.limited {
+                                        if l.0 == call && l.1 == limited_name {
+                                                limited = true
+                                        }
+                                }
+                        }
+                        if (which == 1 || which == 2) && message.len() > 3 && limited {
+                                events.push(.Limited { name: limited_name, player: message[3].as_int().to_i32(), call })
+                        }
+                } else if kind == 1 && message.len() >= 5 && message[2].is_text() {
+                        let call_name = message[2].as_text()
+                        let call_raw = message[3].as_bool()
+                        if rpc_raw(call_name) == .Some(call_raw) {
+                                let args = Vec.new<Value>()
+                                for i in 5..message.len() {
+                                        args.push(message[i].clone())
+                                }
+                                if call_raw {
+                                        events.push(.CallRaw { id: message[1].as_int(), name: call_name, player: source, bytes: args_at(args, 0).as_bytes() })
+                                } else {
+                                        events.push(.Call { id: message[1].as_int(), name: call_name, player: source, args })
+                                }
+                        }
+                }
+        } else if channel == 0 && !raw && name == "@http" {
+                let answers = ask_service("http.poll", [.Array(waiting(.Http))]) ?? .Nil
+                for found in answers.items() {
+                        let .Some(id) = claim(found.get("id").as_int_or(-1), .Http) else { continue }
+                        let headers = Vec.new<(str, str)>()
+                        if found.get("headers") is .Map(pairs) {
+                                for pair in pairs {
+                                        headers.push((pair.0.as_text(), pair.1.as_text()))
+                                }
+                        }
+                        let error: Option<str> = if found.get("error").is_text() { .Some(found.get("error").as_text()) } else { .None }
+                        events.push(.Http { id, response: HttpResponse { status: found.get("status").as_int(), headers, body: found.get("body").as_bytes(), error } })
+                }
+        } else if channel == 0 && !raw && name == "@db" {
+                let answers = ask_service("db.poll", [.Array(waiting(.Job))]) ?? .Nil
+                for entry in answers.items() {
+                        if entry.size() != 3 {
+                                continue
+                        }
+                        let .Some(id) = claim(entry.at(0).as_int_or(-1), .Job) else { continue }
+                        if entry.at(1).is_text() {
+                                events.push(answered(id, false, .Nil, "error", entry.at(1).as_text()))
+                        } else {
+                                events.push(answered(id, true, entry.at(2).at(0), "", ""))
+                        }
+                }
+        } else {
+                let args = if raw { Vec.new<Value>() } else { unpack_args(payload) }
+                let event_name = if std.text.starts_with(name, "@") { name[1..].clone() } else { name.clone() }
+                let hearers = Vec.new<(u64, Hearing)>()
+                {
+                        let h = Host.kept(0)
+                        let s = std.hot.box_take<Sdk>(h)
+                        defer { std.hot.box_put<Sdk>(h, move s) }
+                        s.cancelled = false
+                        for l in s.listeners {
+                                if same_key(l, channel, raw, name) {
+                                        hearers.push((l.id, l.hearing.clone()))
+                                }
+                        }
+                }
+                let plain_done = false
+                for hearer in hearers {
+                        let id = hearer.0
+                        match hearer.1 {
+                                .Plain | .Once => {
+                                        if hearer.1 is .Once {
+                                                let _ = unlisten(id)
+                                        }
+                                        if !plain_done {
+                                                plain_done = true
+                                                if channel == 0 && raw {
+                                                        events.push(.LocalRaw { name: event_name.clone(), bytes: payload.to_vec() })
+                                                } else if channel == 0 {
+                                                        events.push(.Local { name: event_name.clone(), args: args.clone() })
+                                                } else if raw {
+                                                        events.push(.ClientRaw { name: event_name.clone(), player: source, bytes: payload.to_vec() })
+                                                } else {
+                                                        events.push(.Client { name: event_name.clone(), player: source, args: args.clone() })
+                                                }
+                                        }
+                                }
+                                .Typed => {
+                                        if typed(event_name, args) is .Some(e) {
+                                                events.push(e)
+                                        }
+                                }
+                                .Command { key } => {
+                                        let player = args_at(args, 0).as_int().to_i32()
+                                        let typed_line = args_at(args, 2).as_text()
+                                        if typed_line.len() == 0 {
+                                                for word in args_at(args, 1).items() {
+                                                        if typed_line.len() > 0 {
+                                                                typed_line.push(" ")
+                                                        }
+                                                        typed_line.push(word.as_text())
+                                                }
+                                        }
+                                        let text = std.text.trim(typed_line)
+                                        let words = Vec.new<str>()
+                                        let bytes = std.bytes.of_str(text)
+                                        let at: u64 = 0
+                                        while at < bytes.len() {
+                                                let c = bytes[at]
+                                                if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+                                                        at = at + 1
+                                                } else if c == '"' {
+                                                        let end = at + 1
+                                                        while end < bytes.len() && bytes[end] != '"' {
+                                                                end = end + 1
+                                                        }
+                                                        words.push(std.text.from_utf8_lossy(bytes[at + 1..end]))
+                                                        at = if end < bytes.len() { end + 1 } else { bytes.len() }
+                                                } else {
+                                                        let stop = at
+                                                        while stop < bytes.len() && bytes[stop] != ' ' && bytes[stop] != '\t' && bytes[stop] != '\n' && bytes[stop] != '\r' {
+                                                                stop = stop + 1
+                                                        }
+                                                        words.push(std.text.from_utf8_lossy(bytes[at..stop]))
+                                                        at = stop
+                                                }
+                                        }
+                                        let from: Option<i32> = if player > 0 { .Some(player) } else { .None }
+                                        let invoker = if player > 0 { get_player_name(player) ?? "" } else { "console" }
+                                        events.push(.Command { name: key.clone(), args: words, raw: text.clone(), source: from, invoker })
+                                }
+                                .Meta { scope, key, target } => {
+                                        let bag = args_at(args, 0).as_text()
+                                        let meta_key = args_at(args, 1).as_text()
+                                        let by = args_at(args, 3).as_text()
+                                        let found_scope = ""
+                                        let found_target: Option<i64> = .None
+                                        if bag == "global" {
+                                                found_scope = "global"
+                                        }
+                                        if bag_target(bag, "player:") is .Some(n) {
+                                                found_scope = "player"
+                                                found_target = .Some(n)
+                                        }
+                                        if bag_target(bag, "entity:") is .Some(n) {
+                                                found_scope = "entity"
+                                                found_target = .Some(n)
+                                        }
+                                        let wanted = found_scope.len() > 0
+                                        if scope is .Some(want) && want != found_scope {
+                                                wanted = false
+                                        }
+                                        if key is .Some(want) && want != meta_key {
+                                                wanted = false
+                                        }
+                                        if target is .Some(want) {
+                                                if found_target is .Some(have) && have == want {
+                                                } else {
+                                                        wanted = false
+                                                }
+                                        }
+                                        if wanted {
+                                                let by_player: Option<i32> = if bag_target(by, "player:") is .Some(n) { .Some(n.to_i32()) } else { .None }
+                                                events.push(.MetaChange { id, scope: found_scope, target: found_target, key: meta_key, value: args_at(args, 2), source: by_player })
+                                        }
+                                }
+                                .Waiting => {
+                                        let _ = unlisten(id)
+                                        {
+                                                let h = Host.kept(0)
+                                                let s = std.hot.box_take<Sdk>(h)
+                                                defer { std.hot.box_put<Sdk>(h, move s) }
+                                                s.timers.retain { t => !(t.due is .Expire { wait: w } && w == id) }
+                                        }
+                                        events.push(.Waited { id, args: .Some(args.clone()) })
+                                }
+                        }
+                }
+        }
         hand<R>(move events, f)
 }
 
@@ -885,43 +858,37 @@ priv fn reply_value(v: Value) needs { Host } {
         Host.reply(pack_args([v.clone()]))
 }
 
-priv fn settle_refs(pid: u64, resolve: Value, reject: Value) needs { Host } {
-        let previous = promise_take(pid)
-        let settled: Option<(bool, Value)> = if previous is .Some(.Export { settled, .. }) { settled.clone() } else { .None }
-        if settled is .Some(done) {
-                let _ = call_ref(if done.0 { resolve } else { reject }, [done.1.clone()])
-        } else {
-                promise_put(pid, .Export { resolve: resolve.clone(), reject: reject.clone(), settled: .None })
-        }
-}
-
 priv fn number_after(text: str, prefix: str) -> u64 {
         std.text.parse_u64(text[prefix.len()..]) ?? 0
 }
 
-priv fn user_call<R: std.Storable>(move e: Event, f: (mut R, Event) -> () from { f }) -> i32 needs { Host } {
+priv fn user_call<R: std.Storable + ?Discard>(move e: Event, f: (mut R, Event) -> () from { f }) -> i32 needs { Host } {
         let handle = Host.kept(1)
         let .Some(state) = std.hot.try_box_take<R>(handle) else {
-                Host.reply("the resource is busy: it called itself")
-                return 2
+                let pid = next_id()
+                let promise = export_promise(pid)
+                let _ = schedule(0, false, .Queued { target: .Promise { id: pid }, event: move e, caller: get_invoking_resource() })
+                reply_value(promise)
+                return 1
         }
         let _ = take_answer()
         f(mut state, e)
         std.hot.box_put<R>(handle, move state)
         let (given, later) = take_answer()
         if later is .Some(pid) {
-                promise_put(pid, .Export { resolve: .Nil, reject: .Nil, settled: .None })
-                let settle_ref = make_ref("@settle:$pid")
-                let promise = Value.map()
-                promise.set("@promise", settle_ref)
-                reply_value(promise)
+                reply_value(export_promise(pid))
         } else {
                 reply_value(given ?? .Nil)
         }
         1
 }
 
-priv fn inner_call<R: std.Storable>(name: str, args: Vec<Value>, caller: str, f: (mut R, Event) -> () from { f }) -> i32 needs { Host } {
+pub fn run_call<R: std.Storable + ?Discard>(name_bytes: [u8], payload: [u8], caller_bytes: [u8], f: (mut R, Event) -> () from { f }) -> i32 needs { Host } {
+        let name = std.text.from_utf8_lossy(name_bytes)
+        let args = unpack_args(payload)
+        let caller = std.text.from_utf8_lossy(caller_bytes)
+        let outer = swap_caller(caller)
+        defer { let _ = swap_caller(outer) }
         if std.text.starts_with(name, "$") {
                 let parts = std.text.split(name, ":")
                 if parts.len() < 2 {
@@ -939,7 +906,16 @@ priv fn inner_call<R: std.Storable>(name: str, args: Vec<Value>, caller: str, f:
                 }
                 let .Some(tag) = ref_tag(own, 0) else { return 0 }
                 if std.text.starts_with(tag, "@settle:") {
-                        settle_refs(number_after(tag, "@settle:"), args_at(args, 0), args_at(args, 1))
+                        let pid = number_after(tag, "@settle:")
+                        let resolve = args_at(args, 0)
+                        let reject = args_at(args, 1)
+                        let previous = promise_take(pid)
+                        let settled: Option<(bool, Value)> = if previous is .Some(.Export { settled, .. }) { settled.clone() } else { .None }
+                        if settled is .Some(done) {
+                                let _ = call_ref(if done.0 { resolve } else { reject }, [done.1.clone()])
+                        } else {
+                                promise_put(pid, .Export { resolve: resolve.clone(), reject: reject.clone(), settled: .None })
+                        }
                         reply_value(.Nil)
                         return 1
                 }
@@ -958,17 +934,6 @@ priv fn inner_call<R: std.Storable>(name: str, args: Vec<Value>, caller: str, f:
         }
         user_call<R>(.Export { name: name.clone(), args: args.clone(), caller: caller.clone() }, f)
 }
-
-pub fn run_call<R: std.Storable>(name: [u8], payload: [u8], caller: [u8], f: (mut R, Event) -> () from { f }) -> i32 needs { Host } {
-        let outer = swap_caller(std.text.from_utf8_lossy(caller))
-        let status = inner_call<R>(std.text.from_utf8_lossy(name), unpack_args(payload), std.text.from_utf8_lossy(caller), f)
-        let _ = swap_caller(outer)
-        status
-}
-
-
-
-
 
 priv fn drop_job(process: bool, host: i32) needs { Host } {
         let h = Host.kept(0)
@@ -994,37 +959,62 @@ pub fn add_job(process: bool, host: i32) -> u64 needs { Host } {
         id
 }
 
-priv struct Plan { delta: u64, released: Vec<str>, fired: Vec<(u64, Due)>, ticks: Vec<u64>, workers: Vec<(i32, u64)>, processes: Vec<(i32, u64)> }
-
-priv fn plan(now: u64) -> Plan needs { Host } {
-        let h = Host.kept(0)
-        let s = std.hot.box_take<Sdk>(h)
-        defer { std.hot.box_put<Sdk>(h, move s) }
-        let delta = if s.last_tick > 0 { now - s.last_tick } else { 0 }
-        s.last_tick = now
-        s.now = now
-        s.turn = s.turn + 1
-        if now - s.swept >= 1000 {
-                s.swept = now
-                s.refs.retain { r => r.count > 0 || r.until > now }
-        }
+pub fn run_tick<R: std.Storable + ?Discard>(now_signed: i64, f: (mut R, Event) -> () from { f }) needs { Host } {
+        let now = now_signed.to_u64()
+        let delta: u64 = 0
+        let released = Vec.new<str>()
         let fired = Vec.new<(u64, Due)>()
-        let turn = s.turn
-        for t in mut s.timers {
-                if t.at <= now && t.turn != turn {
-                        fired.push((t.id, t.due.clone()))
-                        if t.repeats {
-                                t.at = now + std.num.max(t.ms, 1)
+        let ticks = Vec.new<u64>()
+        let workers = Vec.new<(i32, u64)>()
+        let processes = Vec.new<(i32, u64)>()
+        {
+                let h = Host.kept(0)
+                let s = std.hot.box_take<Sdk>(h)
+                defer { std.hot.box_put<Sdk>(h, move s) }
+                delta = if s.last_tick > 0 { now - s.last_tick } else { 0 }
+                s.last_tick = now
+                s.now = now
+                s.turn = s.turn + 1
+                if now - s.swept >= 1000 {
+                        s.swept = now
+                        s.refs.retain { r => r.count > 0 || r.until > now }
+                }
+                let turn = s.turn
+                for t in mut s.timers {
+                        if t.at <= now && t.turn != turn {
+                                fired.push((t.id, t.due.clone()))
+                                if t.repeats {
+                                        t.at = now + std.num.max(t.ms, 1)
+                                }
                         }
                 }
+                s.timers.retain { t => t.repeats || t.at > now || t.turn == turn }
+                released = std.mem.replace(mut s.released, Vec.new<str>())
+                ticks = s.ticks.clone()
+                workers = s.workers.clone()
+                processes = s.processes.clone()
         }
-        s.timers.retain { t => t.repeats || t.at > now || t.turn == turn }
-        let released = std.mem.replace(mut s.released, Vec.new<str>())
-        Plan { delta, released: move released, fired: move fired, ticks: s.ticks.clone(), workers: s.workers.clone(), processes: s.processes.clone() }
-}
-
-priv fn poll(p: Plan, mut events: Vec<Event>) needs { Host } {
-        for job in p.workers {
+        for reference in released {
+                let parts = split_ref(reference)
+                let _ = invoke(parts.0, "$$del:${parts.1}", [])
+        }
+        let events = Vec.new<Event>()
+        let queued = Vec.new<(Target, Event, str)>()
+        for one in fired {
+                match one.1 {
+                        .Queued { target, event, caller } => queued.push((target.clone(), event.clone(), caller.clone())),
+                        .User => events.push(.Timer { id: one.0 }),
+                        .Expire { wait } => {
+                                let _ = unlisten(wait)
+                                events.push(.Waited { id: wait, args: .None })
+                        }
+                        .Later { event } => events.push(event.clone()),
+                }
+        }
+        for id in ticks {
+                events.push(.Tick { id, dt: delta })
+        }
+        for job in workers {
                 let size = Host.worker_poll(job.0)
                 if size == -3 {
                         continue
@@ -1038,7 +1028,7 @@ priv fn poll(p: Plan, mut events: Vec<Event>) needs { Host } {
                         events.push(answered(job.1, false, .Nil, "error", host_error()))
                 }
         }
-        for job in p.processes {
+        for job in processes {
                 let size = Host.process_poll(job.0)
                 if size == -3 {
                         continue
@@ -1052,30 +1042,26 @@ priv fn poll(p: Plan, mut events: Vec<Event>) needs { Host } {
                 }
                 events.push(.Process { id: job.1, result })
         }
-}
-
-pub fn run_tick<R: std.Storable>(now: i64, f: (mut R, Event) -> () from { f }) needs { Host } {
-        let p = plan(now.to_u64())
-        for reference in p.released {
-                let parts = split_ref(reference)
-                let _ = invoke(parts.0, "$$del:${parts.1}", [])
-        }
-        let events = Vec.new<Event>()
-        for fired in p.fired {
-                match fired.1 {
-                        .User => events.push(.Timer { id: fired.0 }),
-                        .Expire { wait } => {
-                                let _ = unlisten(wait)
-                                events.push(.Waited { id: wait, args: .None })
-                        }
-                        .Later { event } => events.push(event.clone()),
+        hand<R>(move events, f)
+        for q in move queued {
+                let (target, e, caller) = move q
+                let handle = Host.kept(1)
+                let .Some(state) = std.hot.try_box_take<R>(handle) else {
+                        let _ = schedule(0, false, .Queued { target: move target, event: move e, caller: caller.clone() })
+                        continue
+                }
+                let outer = swap_caller(caller)
+                let _ = take_answer()
+                f(mut state, e)
+                std.hot.box_put<R>(handle, move state)
+                let _ = swap_caller(outer)
+                let (given, later) = take_answer()
+                if later is .Some(pid) {
+                        promise_put(pid, .Forward { target: move target })
+                } else {
+                        finish(target, true, given ?? .Nil)
                 }
         }
-        for id in p.ticks {
-                events.push(.Tick { id, dt: p.delta })
-        }
-        poll(p, mut events)
-        hand<R>(move events, f)
 }
 
 pub fn run_handlers() -> i32 needs { Host } {
