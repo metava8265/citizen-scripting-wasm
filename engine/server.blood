@@ -1,15 +1,3 @@
-namespace engine
-
-pub struct CommandInfo { pub name: str, pub help: str, pub players: bool, pub resource: str }
-
-pub fn get_commands() -> Vec<CommandInfo> needs { Host } {
-        let out = Vec.new<CommandInfo>()
-        for entry in service("commands.list", []).items() {
-                out.push(CommandInfo { name: entry.get("name").as_text(), help: entry.get("help").as_text(), players: entry.get("players").as_bool(), resource: entry.get("resource").as_text() })
-        }
-        out
-}
-
 namespace engine.http
 
 pub struct Options {
@@ -150,54 +138,10 @@ pub fn kept() -> engine.Value needs { engine.Host } {
         engine.service("resource.kept", [])
 }
 
-pub fn on_server_resource_start() -> u64 needs { engine.Host } {
-        engine.listen(0, false, engine.heard("serverResourceStart"), .Typed)
-}
-
-pub fn on_server_resource_stop() -> u64 needs { engine.Host } {
-        engine.listen(0, false, engine.heard("serverResourceStop"), .Typed)
-}
-
 namespace engine.players
 
-pub struct State {
-        pub position: Option<engine.Vector3>
-        pub heading: f32
-        pub health: i64
-        pub armour: i64
-        pub model: i64
-        pub weapon: i64
-        pub ammo: i64
-        pub clip: i64
-        pub dead: bool
-        pub in_vehicle: bool
-        pub seat: i64
-        pub vehicle_model: i64
-        pub vehicle_type: str
-        pub last_heard: i64
-}
-
-priv fn value(player: i32, name: str) -> Option<engine.Value> needs { engine.Host } {
-        if !engine.player_exists(player) {
-                let _ = engine.set_error("not-found")
-                return Option.None
-        }
-        engine.succeed()
-        .Some(engine.ask("players", name, [.Int(player.to_i64())]))
-}
-
-priv fn number(player: i32, name: str) -> Option<i64> needs { engine.Host } {
-        let .Some(v) = value(player, name) else { return Option.None }
-        .Some(v.as_int())
-}
-
-priv fn yes(player: i32, name: str) -> bool needs { engine.Host } {
-        let .Some(v) = value(player, name) else { return false }
-        v.as_bool()
-}
-
 priv fn action(player: i32, name: str, args: [engine.Value]) -> bool needs { engine.Host } {
-        if !engine.player_exists(player) {
+        if !engine.ask("players", "exists", [.Int(player.to_i64())]).as_bool() {
                 return engine.set_error("not-found")
         }
         let all = Vec.new<engine.Value>()
@@ -206,161 +150,6 @@ priv fn action(player: i32, name: str, args: [engine.Value]) -> bool needs { eng
                 all.push(a.clone())
         }
         engine.ok(engine.ask("players", name, all).as_bool(), "invalid")
-}
-
-priv fn place(player: i32, name: str) -> Option<engine.Vector3> needs { engine.Host } {
-        let at: Option<engine.Vector3> = if engine.player_exists(player) { engine.ask("players", name, [.Int(player.to_i64())]).as_vector3() } else { .None }
-        if at is .Some(v) {
-                engine.succeed()
-                return .Some(v)
-        }
-        let _ = engine.set_error("not-found")
-        Option.None
-}
-
-pub fn exists(player: i32) -> bool needs { engine.Host } {
-        engine.player_exists(player)
-}
-
-pub fn admin(player: i32) -> bool needs { engine.Host } {
-        yes(player, "admin")
-}
-
-pub fn in_vehicle(player: i32) -> bool needs { engine.Host } {
-        yes(player, "inVehicle")
-}
-
-pub fn dead(player: i32) -> bool needs { engine.Host } {
-        yes(player, "dead")
-}
-
-pub fn has_waypoint(player: i32) -> bool needs { engine.Host } {
-        yes(player, "hasWaypoint")
-}
-
-pub fn position(player: i32) -> Option<engine.Vector3> needs { engine.Host } {
-        place(player, "position")
-}
-
-pub fn vehicle_position(player: i32) -> Option<engine.Vector3> needs { engine.Host } {
-        place(player, "vehiclePosition")
-}
-
-pub fn waypoint(player: i32) -> Option<engine.Vector2> needs { engine.Host } {
-        let .Some(at) = place(player, "waypoint") else { return Option.None }
-        .Some(engine.Vector2 { x: at.x, y: at.y })
-}
-
-pub fn heading(player: i32) -> Option<f32> needs { engine.Host } {
-        let .Some(v) = value(player, "heading") else { return Option.None }
-        .Some(v.as_float().to_f32())
-}
-
-pub fn seat(player: i32) -> Option<i64> needs { engine.Host } {
-        number(player, "seat")
-}
-
-pub fn health(player: i32) -> Option<i64> needs { engine.Host } {
-        number(player, "health")
-}
-
-pub fn armour(player: i32) -> Option<i64> needs { engine.Host } {
-        number(player, "armour")
-}
-
-pub fn model(player: i32) -> Option<i64> needs { engine.Host } {
-        number(player, "model")
-}
-
-pub fn weapon(player: i32) -> Option<i64> needs { engine.Host } {
-        number(player, "weapon")
-}
-
-pub fn ammo(player: i32) -> Option<i64> needs { engine.Host } {
-        number(player, "ammo")
-}
-
-pub fn clip(player: i32) -> Option<i64> needs { engine.Host } {
-        number(player, "clip")
-}
-
-pub fn last_heard(player: i32) -> Option<i64> needs { engine.Host } {
-        number(player, "lastHeard")
-}
-
-pub fn vehicle_model(player: i32) -> Option<i64> needs { engine.Host } {
-        number(player, "vehicleModel")
-}
-
-pub fn vehicle_type(player: i32) -> Option<str> needs { engine.Host } {
-        let .Some(v) = value(player, "vehicleType") else { return Option.None }
-        .Some(v.as_text())
-}
-
-pub fn kick(player: i32, reason: str) -> bool needs { engine.Host } {
-        action(player, "kick", [.Text(reason.clone())])
-}
-
-pub fn teleport(player: i32, p: engine.Vector3, heading: Option<f32>) -> bool needs { engine.Host } {
-        let h: engine.Value = if heading is .Some(v) { .Float(v.to_f64()) } else { .Nil }
-        action(player, "teleport", [.Float(p.x.to_f64()), .Float(p.y.to_f64()), .Float(p.z.to_f64()), h])
-}
-
-pub fn set_health(player: i32, health: i64) -> bool needs { engine.Host } {
-        action(player, "setHealth", [.Int(health)])
-}
-
-pub fn set_armour(player: i32, armour: i64) -> bool needs { engine.Host } {
-        action(player, "setArmour", [.Int(armour)])
-}
-
-pub fn set_proofs(player: i32, flags: i64) -> bool needs { engine.Host } {
-        action(player, "setProofs", [.Int(flags)])
-}
-
-pub fn give_weapon(player: i32, weapon: engine.Value, ammo: i64, equip: bool) -> bool needs { engine.Host } {
-        action(player, "giveWeapon", [weapon.clone(), .Int(ammo), .Bool(equip)])
-}
-
-pub fn allow_weapon(player: i32, weapon: engine.Value, allow: bool) -> bool needs { engine.Host } {
-        action(player, "allowWeapon", [weapon.clone(), .Bool(allow)])
-}
-
-pub fn remove_weapon(player: i32, weapon: engine.Value) -> bool needs { engine.Host } {
-        action(player, "removeWeapon", [weapon.clone()])
-}
-
-pub fn remove_all_weapons(player: i32) -> bool needs { engine.Host } {
-        action(player, "removeAllWeapons", [])
-}
-
-pub fn set_ammo(player: i32, weapon: engine.Value, ammo: i64) -> bool needs { engine.Host } {
-        action(player, "setAmmo", [weapon.clone(), .Int(ammo)])
-}
-
-pub fn state(player: i32) -> Option<State> needs { engine.Host } {
-        let s = engine.ask_service("players.state", [.Int(player.to_i64())]) ?? .Nil
-        if !s.is_map() {
-                let _ = engine.set_error("not-found")
-                return Option.None
-        }
-        engine.succeed()
-        .Some(State {
-                position: s.get("position").as_vector3()
-                heading: s.get("heading").as_float().to_f32()
-                health: s.get("health").as_int()
-                armour: s.get("armour").as_int()
-                model: s.get("model").as_int()
-                weapon: s.get("weapon").as_int()
-                ammo: s.get("ammo").as_int()
-                clip: s.get("clip").as_int()
-                dead: s.get("dead").as_bool()
-                in_vehicle: s.get("inVehicle").as_bool()
-                seat: s.get("seat").as_int()
-                vehicle_model: s.get("vehicleModel").as_int()
-                vehicle_type: s.get("vehicleType").as_text()
-                last_heard: s.get("lastHeard").as_int()
-        })
 }
 
 pub fn defer_connecting(player: i32) -> bool needs { engine.Host } {
@@ -377,70 +166,6 @@ pub fn done_connecting(player: i32) -> bool needs { engine.Host } {
 
 pub fn refuse_connecting(player: i32, reason: str) -> bool needs { engine.Host } {
         action(player, "refuseConnecting", [.Text(reason.clone())])
-}
-
-priv fn typed(name: str) -> u64 needs { engine.Host } {
-        engine.listen(0, false, engine.heard(name), .Typed)
-}
-
-pub fn on_connecting() -> u64 needs { engine.Host } {
-        typed("playerConnecting")
-}
-
-pub fn on_joining() -> u64 needs { engine.Host } {
-        typed("playerJoining")
-}
-
-pub fn on_spawned() -> u64 needs { engine.Host } {
-        typed("playerSpawned")
-}
-
-pub fn on_dropped() -> u64 needs { engine.Host } {
-        typed("playerDropped")
-}
-
-pub fn on_model_change() -> u64 needs { engine.Host } {
-        typed("playerModelChange")
-}
-
-pub fn on_weapon_change() -> u64 needs { engine.Host } {
-        typed("weaponChange")
-}
-
-pub fn on_enter_vehicle() -> u64 needs { engine.Host } {
-        typed("playerEnterVehicle")
-}
-
-pub fn on_left_vehicle() -> u64 needs { engine.Host } {
-        typed("playerLeftVehicle")
-}
-
-pub fn on_change_vehicle_seat() -> u64 needs { engine.Host } {
-        typed("playerChangeVehicleSeat")
-}
-
-pub fn on_damaged() -> u64 needs { engine.Host } {
-        typed("playerDamaged")
-}
-
-pub fn on_death() -> u64 needs { engine.Host } {
-        typed("playerDeath")
-}
-
-pub fn on_respawn() -> u64 needs { engine.Host } {
-        typed("playerRespawn")
-}
-
-pub fn on_waypoint_created() -> u64 needs { engine.Host } {
-        typed("waypointCreated")
-}
-
-pub fn on_waypoint_reached() -> u64 needs { engine.Host } {
-        typed("waypointReached")
-}
-
-pub fn on_waypoint_removed() -> u64 needs { engine.Host } {
-        typed("waypointRemoved")
 }
 
 namespace engine.colshapes
@@ -465,14 +190,6 @@ pub fn exists(colshape: i64) -> bool needs { engine.Host } {
 
 pub fn is_inside(colshape: i64, player: i32) -> bool needs { engine.Host } {
         engine.ask("colshapes", "isInside", [.Int(colshape), .Int(player.to_i64())]).as_bool()
-}
-
-pub fn on_enter() -> u64 needs { engine.Host } {
-        engine.listen(0, false, engine.heard("playerEnterColshape"), .Typed)
-}
-
-pub fn on_exit() -> u64 needs { engine.Host } {
-        engine.listen(0, false, engine.heard("playerLeftColshape"), .Typed)
 }
 
 namespace engine.db

@@ -4,23 +4,104 @@
 
 namespace engine
 {
-        struct CommandInfo
+        struct HttpOptions
         {
-                std::string name;
-                std::string help;
-                bool players = false;
-                std::string resource;
+                std::string method = "GET";
+                std::map<std::string, std::string> headers;
+                std::map<std::string, std::string> query;
+                std::optional<std::string> body;
+                std::optional<Value> json;
+                std::optional<int> timeoutMs;
+                bool followRedirects = true;
         };
 
-        inline std::vector<CommandInfo> getCommands()
+        namespace detail
         {
-                std::optional<Value> entries = detail::service("commands.list", {});
-                std::vector<CommandInfo> out;
-                for (const Value & entry : entries ? entries->items : Args{})
+                inline std::string escape(std::string_view text)
                 {
-                        out.push_back({ entry["name"].asText(), entry["help"].asText(), entry["players"].asBool(), entry["resource"].asText() });
+                        std::string out;
+                        for (unsigned char c : text)
+                        {
+                                if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~')
+                                {
+                                        out += (char)c;
+                                }
+                                else
+                                {
+                                        char coded[4];
+                                        snprintf(coded, sizeof(coded), "%%%02X", c);
+                                        out += coded;
+                                }
+                        }
+                        return out;
                 }
-                return out;
+        }
+
+        namespace http
+        {
+                inline Task<HttpResponse> request(std::string url, HttpOptions options = {})
+                {
+                        for (char & c : options.method)
+                        {
+                                c = (char)std::toupper((unsigned char)c);
+                        }
+                        bool hasBody = options.body || options.json;
+                        if (url.empty() || url.find_first_of(" \t\r\n") != std::string::npos || ((options.method == "GET" || options.method == "HEAD") && hasBody) || (options.body && options.json))
+                        {
+                                return detail::ready(HttpResponse{ 0, {}, "", "the request's url, method or body can't go together" });
+                        }
+                        bool first = url.find('?') == std::string::npos;
+                        for (const auto & [key, value] : options.query)
+                        {
+                                url += (first ? "?" : "&") + detail::escape(key) + "=" + detail::escape(value);
+                                first = false;
+                        }
+                        Value headers = Value::map();
+                        for (const auto & [key, value] : options.headers)
+                        {
+                                headers.set(key, value);
+                        }
+                        if (options.json && !headers.has("Content-Type"))
+                        {
+                                headers.set("Content-Type", "application/json");
+                        }
+                        Value map = Value::map();
+                        map.set("followRedirects", options.followRedirects).set("method", options.method).set("headers", headers);
+                        if (hasBody)
+                        {
+                                map.set("body", options.json ? json::encode(*options.json) : *options.body);
+                        }
+                        if (options.timeoutMs)
+                        {
+                                map.set("timeout", *options.timeoutMs);
+                        }
+                        detail::State & s = detail::state();
+                        if (!s.hearingHttp)
+                        {
+                                s.hearingHttp = true;
+                                __engine_listen(0, 0, "@http", 5, 1);
+                        }
+                        std::optional<Value> id = detail::service("http.request", { url, map });
+                        if (!id || !id->isNumber())
+                        {
+                                return detail::ready(HttpResponse{ 0, {}, "", "the server's http client gave no request id" });
+                        }
+                        auto waiting = std::make_shared<detail::Waiting<HttpResponse>>();
+                        s.requests[id->asInt()] = waiting;
+                        return detail::await(waiting);
+                }
+
+                inline Task<HttpResponse> get(std::string url, HttpOptions options = {})
+                {
+                        options.method = "GET";
+                        return request(std::move(url), std::move(options));
+                }
+
+                inline Task<HttpResponse> post(std::string url, HttpOptions options = {})
+                {
+                        options.method = "POST";
+                        return request(std::move(url), std::move(options));
+                }
         }
 
         namespace resources
@@ -78,38 +159,23 @@ namespace engine
                 {
                         return detail::service("resource.kept", {}).value_or(Value());
                 }
+        }
 
-                inline Off onServerResourceStart(std::function<void(std::string resource)> handler)
+        namespace detail
+        {
+                inline bool playerAction(int player, std::string_view name, Args args)
                 {
-                        return on("serverResourceStart", std::move(handler));
-                }
-
-                inline Off onServerResourceStop(std::function<void(std::string resource)> handler)
-                {
-                        return on("serverResourceStop", std::move(handler));
+                        if (!ask("players", "exists", { player }).asBool())
+                        {
+                                return fail("not-found");
+                        }
+                        args.insert(args.begin(), player);
+                        return ask("players", name, args).asBool() ? succeed(true) : fail("invalid");
                 }
         }
 
         namespace players
         {
-                struct State
-                {
-                        std::optional<Vector3> position;
-                        float heading = 0.0f;
-                        int health = 0;
-                        int armour = 0;
-                        int model = 0;
-                        int weapon = 0;
-                        int ammo = 0;
-                        int clip = 0;
-                        bool dead = false;
-                        bool inVehicle = false;
-                        int seat = 0;
-                        int vehicleModel = 0;
-                        std::string vehicleType;
-                        int64_t lastHeard = 0;
-                };
-
                 struct Deferral
                 {
                         int player = 0;
@@ -134,243 +200,6 @@ namespace engine
                                 return detail::playerAction(player, "refuseConnecting", { std::string(reason) });
                         }
                 };
-
-                inline bool exists(int player)
-                {
-                        return detail::playerExists(player);
-                }
-
-                inline bool admin(int player)
-                {
-                        return detail::playerFlag(player, "admin");
-                }
-
-                inline bool inVehicle(int player)
-                {
-                        return detail::playerFlag(player, "inVehicle");
-                }
-
-                inline bool dead(int player)
-                {
-                        return detail::playerFlag(player, "dead");
-                }
-
-                inline bool hasWaypoint(int player)
-                {
-                        return detail::playerFlag(player, "hasWaypoint");
-                }
-
-                inline std::optional<Vector3> position(int player)
-                {
-                        return detail::playerExists(player) ? detail::succeed(detail::ask("players", "position", { player }).asVector3()) : detail::missing<Vector3>("not-found");
-                }
-
-                inline std::optional<Vector3> vehiclePosition(int player)
-                {
-                        std::optional<Vector3> at = detail::playerExists(player) ? detail::ask("players", "vehiclePosition", { player }).asVector3() : std::nullopt;
-                        return at ? detail::succeed(at) : detail::missing<Vector3>("not-found");
-                }
-
-                inline std::optional<Vector2> waypoint(int player)
-                {
-                        std::optional<Vector3> at = detail::playerExists(player) ? detail::ask("players", "waypoint", { player }).asVector3() : std::nullopt;
-                        return at ? detail::succeed(std::optional<Vector2>(Vector2{ at->x, at->y })) : detail::missing<Vector2>("not-found");
-                }
-
-                inline std::optional<float> heading(int player)
-                {
-                        return detail::playerValue<float>(player, "heading");
-                }
-
-                inline std::optional<int> seat(int player)
-                {
-                        return detail::playerValue<int>(player, "seat");
-                }
-
-                inline std::optional<int> health(int player)
-                {
-                        return detail::playerValue<int>(player, "health");
-                }
-
-                inline std::optional<int> armour(int player)
-                {
-                        return detail::playerValue<int>(player, "armour");
-                }
-
-                inline std::optional<int> model(int player)
-                {
-                        return detail::playerValue<int>(player, "model");
-                }
-
-                inline std::optional<int> weapon(int player)
-                {
-                        return detail::playerValue<int>(player, "weapon");
-                }
-
-                inline std::optional<int> ammo(int player)
-                {
-                        return detail::playerValue<int>(player, "ammo");
-                }
-
-                inline std::optional<int> clip(int player)
-                {
-                        return detail::playerValue<int>(player, "clip");
-                }
-
-                inline std::optional<int64_t> lastHeard(int player)
-                {
-                        return detail::playerValue<int64_t>(player, "lastHeard");
-                }
-
-                inline std::optional<int> vehicleModel(int player)
-                {
-                        return detail::playerValue<int>(player, "vehicleModel");
-                }
-
-                inline std::optional<std::string> vehicleType(int player)
-                {
-                        return detail::playerValue<std::string>(player, "vehicleType");
-                }
-
-                inline bool kick(int player, std::string_view reason = "")
-                {
-                        return detail::playerAction(player, "kick", { std::string(reason) });
-                }
-
-                inline bool teleport(int player, Vector3 position, std::optional<float> heading = std::nullopt)
-                {
-                        return detail::playerAction(player, "teleport", { position.x, position.y, position.z, Value(heading) });
-                }
-
-                inline bool setHealth(int player, int health)
-                {
-                        return detail::playerAction(player, "setHealth", { health });
-                }
-
-                inline bool setArmour(int player, int armour)
-                {
-                        return detail::playerAction(player, "setArmour", { armour });
-                }
-
-                inline bool setProofs(int player, int flags)
-                {
-                        return detail::playerAction(player, "setProofs", { flags });
-                }
-
-                inline bool giveWeapon(int player, Value weapon, int ammo, bool equip = false)
-                {
-                        return detail::playerAction(player, "giveWeapon", { std::move(weapon), ammo, equip });
-                }
-
-                inline bool allowWeapon(int player, Value weapon, bool allow)
-                {
-                        return detail::playerAction(player, "allowWeapon", { std::move(weapon), allow });
-                }
-
-                inline bool removeWeapon(int player, Value weapon)
-                {
-                        return detail::playerAction(player, "removeWeapon", { std::move(weapon) });
-                }
-
-                inline bool removeAllWeapons(int player)
-                {
-                        return detail::playerAction(player, "removeAllWeapons", {});
-                }
-
-                inline bool setAmmo(int player, Value weapon, int ammo)
-                {
-                        return detail::playerAction(player, "setAmmo", { std::move(weapon), ammo });
-                }
-
-                inline std::optional<State> state(int player)
-                {
-                        std::optional<Value> found = detail::service("players.state", { player });
-                        if (!found || !found->isMap())
-                        {
-                                return detail::missing<State>("not-found");
-                        }
-                        const Value & s = *found;
-                        return detail::succeed(std::optional<State>(State{ s["position"].asVector3(), (float)s["heading"].asFloat(), (int)s["health"].asInt(), (int)s["armour"].asInt(), (int)s["model"].asInt(), (int)s["weapon"].asInt(), (int)s["ammo"].asInt(), (int)s["clip"].asInt(), s["dead"].asBool(), s["inVehicle"].asBool(), (int)s["seat"].asInt(), (int)s["vehicleModel"].asInt(), s["vehicleType"].asText(), s["lastHeard"].asInt() }));
-                }
-
-                inline Off onJoining(std::function<void(int player, std::string name, std::string identifier)> handler)
-                {
-                        return on("playerJoining", std::move(handler));
-                }
-
-                inline Off onSpawned(std::function<void(int player)> handler)
-                {
-                        return on("playerSpawned", std::move(handler));
-                }
-
-                inline Off onDropped(std::function<void(int player, std::string reason)> handler)
-                {
-                        return on("playerDropped", std::move(handler));
-                }
-
-                inline Off onModelChange(std::function<void(int player, int model, int oldModel)> handler)
-                {
-                        return on("playerModelChange", std::move(handler));
-                }
-
-                inline Off onWeaponChange(std::function<void(int player, int weapon, int oldWeapon)> handler)
-                {
-                        return on("weaponChange", std::move(handler));
-                }
-
-                inline Off onEnterVehicle(std::function<void(int player, int vehicleModel, int seat, std::string vehicleType)> handler)
-                {
-                        return on("playerEnterVehicle", std::move(handler));
-                }
-
-                inline Off onLeftVehicle(std::function<void(int player, int vehicleModel, int seat, std::string vehicleType)> handler)
-                {
-                        return on("playerLeftVehicle", std::move(handler));
-                }
-
-                inline Off onChangeVehicleSeat(std::function<void(int player, int vehicleModel, int seat, int oldSeat, std::string vehicleType)> handler)
-                {
-                        return on("playerChangeVehicleSeat", std::move(handler));
-                }
-
-                inline Off onDamaged(std::function<void(int player, int damage, int armour, int weapon, std::string attacker, int attackerModel)> handler)
-                {
-                        return on("playerDamaged", std::move(handler));
-                }
-
-                inline Off onDeath(std::function<void(int player, int cause)> handler)
-                {
-                        return on("playerDeath", [handler](const Args & args) { handler(argument<int>(args, 0), argument<int>(args, 2)); });
-                }
-
-                inline Off onRespawn(std::function<void(int player)> handler)
-                {
-                        return on("playerRespawn", std::move(handler));
-                }
-
-                inline Off onWaypointCreated(std::function<void(int player, float x, float y)> handler)
-                {
-                        return on("waypointCreated", std::move(handler));
-                }
-
-                inline Off onWaypointReached(std::function<void(int player, float x, float y)> handler)
-                {
-                        return on("waypointReached", std::move(handler));
-                }
-
-                inline Off onWaypointRemoved(std::function<void(int player, float x, float y)> handler)
-                {
-                        return on("waypointRemoved", std::move(handler));
-                }
-
-                inline Off onConnecting(std::function<void(int player, const std::string & name, const std::string & identifier, Deferral deferral)> handler)
-                {
-                        return on("playerConnecting", [handler](const Args & args)
-                        {
-                                int player = argument<int>(args, 0);
-                                handler(player, argument<std::string>(args, 1), argument<std::string>(args, 2), Deferral{ player });
-                        });
-                }
         }
 
         namespace colshapes
@@ -394,16 +223,6 @@ namespace engine
                 inline bool isInside(int colshape, int player)
                 {
                         return detail::ask("colshapes", "isInside", { colshape, player }).asBool();
-                }
-
-                inline Off onEnter(std::function<void(int player, int colshape)> handler)
-                {
-                        return on("playerEnterColshape", std::move(handler));
-                }
-
-                inline Off onExit(std::function<void(int player, int colshape)> handler)
-                {
-                        return on("playerLeftColshape", std::move(handler));
                 }
         }
 

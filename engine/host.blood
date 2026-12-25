@@ -11,14 +11,12 @@ pub extern service Host {
         fn service(name: [u8], payload: [u8]) -> i32 = "service";
         fn native(space: [u8], name: [u8], payload: [u8]) -> i32 = "native";
         fn read_file(path: [u8]) -> i32 = "read_file";
-        fn caller() -> i32 = "caller";
         fn resource() -> i32 = "resource";
         fn take(mut buffer: [u8]) -> i32 = "take";
         fn error(mut buffer: [u8]) -> i32 = "error";
         fn reply(bytes: [u8]) -> () = "reply";
         fn token(@ptr mut buffer: [u8]) -> () = "token";
         fn budget() -> i32 = "budget";
-        fn out_of_memory() -> () = "out_of_memory";
         fn now() -> i64 = "now";
         fn stop(restart: i32) -> () = "stop";
         fn worker_start(function: [u8], input: [u8]) -> i32 = "worker_start";

@@ -906,7 +906,7 @@ namespace engine
                                                         out += (char)(0x80 | ((code >> 6) & 0x3F));
                                                         out += (char)(0x80 | (code & 0x3F));
                                                 }
-                        
+
                                                 break;
                                         }
                                         default:

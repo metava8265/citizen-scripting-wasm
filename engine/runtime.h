@@ -43,8 +43,8 @@ namespace engine
         {
                 bool ok = false;
                 Value value;
-                std::string code;
-                std::string message;
+                std::string code = {};
+                std::string message = {};
 
                 explicit operator bool() const
                 {
@@ -897,7 +897,7 @@ namespace engine
                                 {
                                         service("rpc.reply", { message[1].asInt(), false, why });
                                 }
-                
+
                                 return;
                         }
                         if (channel == 0 && !raw && name == "@http")
@@ -935,7 +935,7 @@ namespace engine
                                         __engine_budget();
                                         settle(waiting, std::move(response));
                                 }
-                
+
                                 return;
                         }
                         if (channel == 0 && !raw && name == "@db")
@@ -958,7 +958,7 @@ namespace engine
                                         __engine_budget();
                                         settle(waiting, entry[1].isText() ? Result{ false, Value(), "error", entry[1].text } : Result{ true, entry[2][0] });
                                 }
-                
+
                                 return;
                         }
                         auto found = s.listeners.find({ channel, raw, std::string(name) });
@@ -1335,30 +1335,6 @@ namespace engine
                         ticks.erase(at);
                         return true;
                 };
-        }
-
-        inline Task<Result> runWorker(std::string_view function, std::string_view input)
-        {
-                int32_t id = __engine_worker_start(function.data(), (uint32_t)function.size(), input.data(), (uint32_t)input.size());
-                if (id < 0)
-                {
-                        return detail::ready(Result{ false, Value(), "denied", detail::hostError() });
-                }
-                auto waiting = std::make_shared<detail::Waiting<Result>>();
-                detail::state().workers[id] = waiting;
-                return detail::await(waiting);
-        }
-
-        inline Task<ProcessResult> spawnProcess(std::string_view command)
-        {
-                int32_t id = __engine_process_start(command.data(), (uint32_t)command.size());
-                if (id < 0)
-                {
-                        return detail::ready(ProcessResult{ false, -1, detail::hostError() });
-                }
-                auto waiting = std::make_shared<detail::Waiting<ProcessResult>>();
-                detail::state().processes[id] = waiting;
-                return detail::await(waiting);
         }
 }
 

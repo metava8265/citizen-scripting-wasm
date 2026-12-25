@@ -19,7 +19,6 @@ pub enum Event {
         Timer { id: u64 },
         Tick { id: u64, dt: u64 },
         Limited { name: str, player: i32, call: bool },
-        MetaChange { id: u64, scope: str, target: Option<i64>, key: str, value: Value, source: Option<i32> },
         Waited { id: u64, args: Option<Vec<Value>> },
         Answered { id: u64, answer: Answer },
         Http { id: u64, response: HttpResponse },
@@ -48,9 +47,7 @@ pub enum Event {
 pub enum Hearing {
         Plain,
         Once,
-        Typed,
         Command { key: str },
-        Meta { scope: Option<str>, key: Option<str>, target: Option<i64> },
         Waiting,
 }
 
@@ -503,14 +500,6 @@ priv fn typed(name: str, args: [Value]) -> Option<Event> {
         Option.None
 }
 
-priv fn bag_target(bag: str, prefix: str) -> Option<i64> {
-        if !std.text.starts_with(bag, prefix) || bag.len() <= prefix.len() {
-                return Option.None
-        }
-        let number = std.text.parse_i64(bag[prefix.len()..]) ?? 0
-        .Some(number)
-}
-
 priv fn rpc_raw(name: str) -> Option<bool> needs { Host } {
         let s = take_sdk()
         defer { put_sdk(move s) }
@@ -690,17 +679,12 @@ priv fn collect(channel: i32, name: str, payload: [u8], source: i32, raw: bool) 
                                                 if channel == 0 && raw {
                                                         events.push(.LocalRaw { name: event_name.clone(), bytes: payload.to_vec() })
                                                 } else if channel == 0 {
-                                                        events.push(.Local { name: event_name.clone(), args: args.clone() })
+                                                        events.push(typed(event_name, args) ?? .Local { name: event_name.clone(), args: args.clone() })
                                                 } else if raw {
                                                         events.push(.ClientRaw { name: event_name.clone(), player: source, bytes: payload.to_vec() })
                                                 } else {
                                                         events.push(.Client { name: event_name.clone(), player: source, args: args.clone() })
                                                 }
-                                        }
-                                }
-                                .Typed => {
-                                        if typed(event_name, args) is .Some(e) {
-                                                events.push(e)
                                         }
                                 }
                                 .Command { key } => {
@@ -739,43 +723,8 @@ priv fn collect(channel: i32, name: str, payload: [u8], source: i32, raw: bool) 
                                                 }
                                         }
                                         let from: Option<i32> = if player > 0 { .Some(player) } else { .None }
-                                        let invoker = if player > 0 { get_player_name(player) ?? "" } else { "console" }
+                                        let invoker = if player > 0 { ask("players", "name", [.Int(player.to_i64())]).as_text() } else { "console" }
                                         events.push(.Command { name: key.clone(), args: words, raw: text.clone(), source: from, invoker })
-                                }
-                                .Meta { scope, key, target } => {
-                                        let bag = args_at(args, 0).as_text()
-                                        let meta_key = args_at(args, 1).as_text()
-                                        let by = args_at(args, 3).as_text()
-                                        let found_scope = ""
-                                        let found_target: Option<i64> = .None
-                                        if bag == "global" {
-                                                found_scope = "global"
-                                        }
-                                        if bag_target(bag, "player:") is .Some(n) {
-                                                found_scope = "player"
-                                                found_target = .Some(n)
-                                        }
-                                        if bag_target(bag, "entity:") is .Some(n) {
-                                                found_scope = "entity"
-                                                found_target = .Some(n)
-                                        }
-                                        let wanted = found_scope.len() > 0
-                                        if scope is .Some(want) && want != found_scope {
-                                                wanted = false
-                                        }
-                                        if key is .Some(want) && want != meta_key {
-                                                wanted = false
-                                        }
-                                        if target is .Some(want) {
-                                                if found_target is .Some(have) && have == want {
-                                                } else {
-                                                        wanted = false
-                                                }
-                                        }
-                                        if wanted {
-                                                let by_player: Option<i32> = if bag_target(by, "player:") is .Some(n) { .Some(n.to_i32()) } else { .None }
-                                                events.push(.MetaChange { id, scope: found_scope, target: found_target, key: meta_key, value: args_at(args, 2), source: by_player })
-                                        }
                                 }
                                 .Waiting => {
                                         let _ = unlisten(id)
