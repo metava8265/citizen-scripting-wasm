@@ -33,6 +33,8 @@ extern "C"
         __attribute__((import_module("engine"), import_name("worker_poll"))) int32_t __engine_worker_poll(int32_t id);
         __attribute__((import_module("engine"), import_name("process_start"))) int32_t __engine_process_start(const char * command, uint32_t size);
         __attribute__((import_module("engine"), import_name("process_poll"))) int32_t __engine_process_poll(int32_t id);
+        __attribute__((import_module("engine"), import_name("pause"))) int32_t __engine_pause(int32_t ms);
+        __attribute__((import_module("engine"), import_name("next_event"))) int32_t __engine_next_event();
 }
 
 namespace engine
@@ -1204,6 +1206,61 @@ namespace engine
         Function function(F body)
         {
                 return Function{ detail::callable(std::move(body)) };
+        }
+
+        namespace detail
+        {
+                inline bool pump(uint64_t ms)
+                {
+                        if (__engine_pause((int32_t)std::min<uint64_t>(ms, INT32_MAX)) < 0)
+                        {
+                                return false;
+                        }
+                        for (int32_t size = __engine_next_event(); size >= 0; size = __engine_next_event())
+                        {
+                                Args fields = msgpack::unpackArgs(take(size));
+                                if (fields.size() == 5)
+                                {
+                                        deliver((int)fields[0].asInt(), fields[1].asText(), fields[2].asText(), (int)fields[3].asInt(), fields[4].asBool());
+                                }
+                        }
+                        tick((uint64_t)__engine_now());
+                        return true;
+                }
+        }
+
+        inline bool block(uint64_t ms)
+        {
+                uint64_t until = (uint64_t)__engine_now() + ms;
+                for (uint64_t now = (uint64_t)__engine_now(); now < until; now = (uint64_t)__engine_now())
+                {
+                        if (!detail::pump(until - now))
+                        {
+                                return false;
+                        }
+                }
+                return true;
+        }
+
+        template<typename T>
+        auto block(Task<T> task, uint64_t timeoutMs)
+        {
+                uint64_t until = (uint64_t)__engine_now() + timeoutMs;
+                while (!task.done() && (uint64_t)__engine_now() < until && detail::pump(std::min<uint64_t>(until - (uint64_t)__engine_now(), 50)))
+                {
+                }
+                if constexpr (std::is_void_v<T>)
+                {
+                        if (task.done())
+                        {
+                                task.await_resume();
+                        }
+                        return task.done();
+                }
+                else
+                {
+                        return task.done() ? std::optional<T>(task.await_resume()) : std::nullopt;
+                }
         }
 
         inline Task<void> wait(uint64_t ms = 0)
