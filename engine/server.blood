@@ -1,0 +1,606 @@
+namespace engine
+
+pub struct CommandInfo { pub name: str, pub help: str, pub players: bool, pub resource: str }
+
+pub fn get_commands() -> Vec<CommandInfo> needs { Host } {
+        let out = Vec.new<CommandInfo>()
+        for entry in service("commands.list", []).items() {
+                out.push(CommandInfo { name: entry.get("name").as_text(), help: entry.get("help").as_text(), players: entry.get("players").as_bool(), resource: entry.get("resource").as_text() })
+        }
+        out
+}
+
+namespace engine.http
+
+pub struct Options {
+        pub method: str = "GET"
+        pub headers: Vec<(str, str)> = []
+        pub query: Vec<(str, str)> = []
+        pub body: Option<Vec<u8>> = .None
+        pub json: Option<engine.Value> = .None
+        pub timeout_ms: Option<i64> = .None
+        pub follow_redirects: bool = true
+}
+
+priv fn escape(text: str) -> str {
+        let out = ""
+        for c in std.bytes.of_str(text) {
+                if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' {
+                        std.text.push_byte(mut out, c)
+                } else {
+                        out.push("%")
+                        out.push(std.text.fmt_hex_u64_upper(c.to_u64(), 2))
+                }
+        }
+        out
+}
+
+priv fn refused(why: str) -> u64 needs { engine.Host } {
+        let id = engine.next_id()
+        engine.ready(.Http { id, response: engine.HttpResponse { status: 0, headers: [], body: [], error: .Some(why.clone()) } })
+        id
+}
+
+pub fn request(url: str, options: Options) -> u64 needs { engine.Host } {
+        let method = std.text.upper(options.method)
+        let has_body = options.body is .Some(_) || options.json is .Some(_)
+        let spaced = std.text.contains(url, " ") || std.text.contains(url, "\t") || std.text.contains(url, "\r") || std.text.contains(url, "\n")
+        if url.len() == 0 || spaced || ((method == "GET" || method == "HEAD") && has_body) || (options.body is .Some(_) && options.json is .Some(_)) {
+                return refused("the request's url, method or body can't go together")
+        }
+        let full = url.clone()
+        let first = !std.text.contains(url, "?")
+        for pair in options.query {
+                full.push(if first { "?" } else { "&" })
+                full.push(escape(pair.0))
+                full.push("=")
+                full.push(escape(pair.1))
+                first = false
+        }
+        let headers = engine.Value.map()
+        let typed = false
+        for pair in options.headers {
+                headers.set(pair.0, .Text(pair.1.clone()))
+                if pair.0 == "Content-Type" {
+                        typed = true
+                }
+        }
+        if options.json is .Some(_) && !typed {
+                headers.set("Content-Type", .Text("application/json"))
+        }
+        let map = engine.Value.map()
+        map.set("followRedirects", .Bool(options.follow_redirects))
+        map.set("method", .Text(method.clone()))
+        map.set("headers", move headers)
+        if options.json is .Some(j) {
+                map.set("body", .Text(engine.json_encode(j)))
+        } else if options.body is .Some(b) {
+                map.set("body", .Bytes(b.clone()))
+        }
+        if options.timeout_ms is .Some(ms) {
+                map.set("timeout", .Int(ms))
+        }
+        engine.hear("@http")
+        let id = engine.ask_service("http.request", [.Text(full.clone()), map.clone()]) ?? .Nil
+        if !id.is_number() {
+                return refused("the server's http client gave no request id")
+        }
+        engine.wait_on(id.as_int(), .Http)
+}
+
+pub fn get(url: str, options: Options) -> u64 needs { engine.Host } {
+        request(url, Options { method: "GET", headers: options.headers.clone(), query: options.query.clone(), body: options.body.clone(), json: options.json.clone(), timeout_ms: options.timeout_ms, follow_redirects: options.follow_redirects })
+}
+
+pub fn post(url: str, options: Options) -> u64 needs { engine.Host } {
+        request(url, Options { method: "POST", headers: options.headers.clone(), query: options.query.clone(), body: options.body.clone(), json: options.json.clone(), timeout_ms: options.timeout_ms, follow_redirects: options.follow_redirects })
+}
+
+pub fn ok(r: engine.HttpResponse) -> bool {
+        r.error is .None && r.status >= 200 && r.status <= 299
+}
+
+pub fn text(r: engine.HttpResponse) -> str {
+        std.text.from_utf8_lossy(r.body)
+}
+
+pub fn json(r: engine.HttpResponse) -> Option<engine.Value> {
+        engine.json_decode(std.text.from_utf8_lossy(r.body))
+}
+
+namespace engine.resources
+
+pub struct FileStat { pub folder: bool, pub size: i64, pub modified_ms: i64 }
+
+pub fn save_file(path: str, bytes: [u8]) -> bool needs { engine.Host } {
+        engine.ask_service("resources.saveFile", [.Text(path.clone()), engine.Value.bytes(bytes)]) is .Some(_)
+}
+
+pub fn delete_file(path: str) -> bool needs { engine.Host } {
+        let deleted = engine.ask_service("resources.saveFile", [.Text(path.clone()), .Nil]) ?? .Nil
+        deleted.as_bool()
+}
+
+pub fn append_file(path: str, bytes: [u8]) -> bool needs { engine.Host } {
+        engine.ask_service("resources.appendFile", [.Text(path.clone()), engine.Value.bytes(bytes)]) is .Some(_)
+}
+
+pub fn rename_file(path: str, new_path: str) -> bool needs { engine.Host } {
+        engine.ask_service("resources.renameFile", [.Text(path.clone()), .Text(new_path.clone())]) is .Some(_)
+}
+
+pub fn list_files(resource: str, folder: str) -> Option<Vec<str>> needs { engine.Host } {
+        let names = engine.ask_service("resources.listFiles", [.Text(resource.clone()), .Text(folder.clone())]) ?? .Nil
+        if names.is_array() { .Some(names.texts()) } else { Option.None }
+}
+
+pub fn stat_file(resource: str, path: str) -> Option<FileStat> needs { engine.Host } {
+        let fields = engine.ask_service("resources.statFile", [.Text(resource.clone()), .Text(path.clone())]) ?? .Nil
+        if !fields.is_map() {
+                return Option.None
+        }
+        .Some(FileStat { folder: fields.get("folder").as_bool(), size: fields.get("size").as_int(), modified_ms: fields.get("mtimeMs").as_float().to_i64() })
+}
+
+pub fn keep(value: engine.Value) -> bool needs { engine.Host } {
+        engine.ask_service("resource.keep", [value.clone()]) is .Some(_)
+}
+
+pub fn kept() -> engine.Value needs { engine.Host } {
+        engine.service("resource.kept", [])
+}
+
+pub fn on_server_resource_start() -> u64 needs { engine.Host } {
+        engine.listen(0, false, engine.heard("serverResourceStart"), .Typed)
+}
+
+pub fn on_server_resource_stop() -> u64 needs { engine.Host } {
+        engine.listen(0, false, engine.heard("serverResourceStop"), .Typed)
+}
+
+namespace engine.players
+
+pub struct State {
+        pub position: Option<engine.Vector3>
+        pub heading: f32
+        pub health: i64
+        pub armour: i64
+        pub model: i64
+        pub weapon: i64
+        pub ammo: i64
+        pub clip: i64
+        pub dead: bool
+        pub in_vehicle: bool
+        pub seat: i64
+        pub vehicle_model: i64
+        pub vehicle_type: str
+        pub last_heard: i64
+}
+
+priv fn value(player: i32, name: str) -> Option<engine.Value> needs { engine.Host } {
+        if !engine.player_exists(player) {
+                let _ = engine.set_error("not-found")
+                return Option.None
+        }
+        engine.succeed()
+        .Some(engine.ask("players", name, [.Int(player.to_i64())]))
+}
+
+priv fn number(player: i32, name: str) -> Option<i64> needs { engine.Host } {
+        let .Some(v) = value(player, name) else { return Option.None }
+        .Some(v.as_int())
+}
+
+priv fn yes(player: i32, name: str) -> bool needs { engine.Host } {
+        let .Some(v) = value(player, name) else { return false }
+        v.as_bool()
+}
+
+priv fn action(player: i32, name: str, args: [engine.Value]) -> bool needs { engine.Host } {
+        if !engine.player_exists(player) {
+                return engine.set_error("not-found")
+        }
+        let all = Vec.new<engine.Value>()
+        all.push(.Int(player.to_i64()))
+        for a in args {
+                all.push(a.clone())
+        }
+        engine.ok(engine.ask("players", name, all).as_bool(), "invalid")
+}
+
+priv fn place(player: i32, name: str) -> Option<engine.Vector3> needs { engine.Host } {
+        let at: Option<engine.Vector3> = if engine.player_exists(player) { engine.ask("players", name, [.Int(player.to_i64())]).as_vector3() } else { .None }
+        if at is .Some(v) {
+                engine.succeed()
+                return .Some(v)
+        }
+        let _ = engine.set_error("not-found")
+        Option.None
+}
+
+pub fn exists(player: i32) -> bool needs { engine.Host } {
+        engine.player_exists(player)
+}
+
+pub fn admin(player: i32) -> bool needs { engine.Host } {
+        yes(player, "admin")
+}
+
+pub fn in_vehicle(player: i32) -> bool needs { engine.Host } {
+        yes(player, "inVehicle")
+}
+
+pub fn dead(player: i32) -> bool needs { engine.Host } {
+        yes(player, "dead")
+}
+
+pub fn has_waypoint(player: i32) -> bool needs { engine.Host } {
+        yes(player, "hasWaypoint")
+}
+
+pub fn position(player: i32) -> Option<engine.Vector3> needs { engine.Host } {
+        place(player, "position")
+}
+
+pub fn vehicle_position(player: i32) -> Option<engine.Vector3> needs { engine.Host } {
+        place(player, "vehiclePosition")
+}
+
+pub fn waypoint(player: i32) -> Option<engine.Vector2> needs { engine.Host } {
+        let .Some(at) = place(player, "waypoint") else { return Option.None }
+        .Some(engine.Vector2 { x: at.x, y: at.y })
+}
+
+pub fn heading(player: i32) -> Option<f32> needs { engine.Host } {
+        let .Some(v) = value(player, "heading") else { return Option.None }
+        .Some(v.as_float().to_f32())
+}
+
+pub fn seat(player: i32) -> Option<i64> needs { engine.Host } {
+        number(player, "seat")
+}
+
+pub fn health(player: i32) -> Option<i64> needs { engine.Host } {
+        number(player, "health")
+}
+
+pub fn armour(player: i32) -> Option<i64> needs { engine.Host } {
+        number(player, "armour")
+}
+
+pub fn model(player: i32) -> Option<i64> needs { engine.Host } {
+        number(player, "model")
+}
+
+pub fn weapon(player: i32) -> Option<i64> needs { engine.Host } {
+        number(player, "weapon")
+}
+
+pub fn ammo(player: i32) -> Option<i64> needs { engine.Host } {
+        number(player, "ammo")
+}
+
+pub fn clip(player: i32) -> Option<i64> needs { engine.Host } {
+        number(player, "clip")
+}
+
+pub fn last_heard(player: i32) -> Option<i64> needs { engine.Host } {
+        number(player, "lastHeard")
+}
+
+pub fn vehicle_model(player: i32) -> Option<i64> needs { engine.Host } {
+        number(player, "vehicleModel")
+}
+
+pub fn vehicle_type(player: i32) -> Option<str> needs { engine.Host } {
+        let .Some(v) = value(player, "vehicleType") else { return Option.None }
+        .Some(v.as_text())
+}
+
+pub fn kick(player: i32, reason: str) -> bool needs { engine.Host } {
+        action(player, "kick", [.Text(reason.clone())])
+}
+
+pub fn teleport(player: i32, p: engine.Vector3, heading: Option<f32>) -> bool needs { engine.Host } {
+        let h: engine.Value = if heading is .Some(v) { .Float(v.to_f64()) } else { .Nil }
+        action(player, "teleport", [.Float(p.x.to_f64()), .Float(p.y.to_f64()), .Float(p.z.to_f64()), h])
+}
+
+pub fn set_health(player: i32, health: i64) -> bool needs { engine.Host } {
+        action(player, "setHealth", [.Int(health)])
+}
+
+pub fn set_armour(player: i32, armour: i64) -> bool needs { engine.Host } {
+        action(player, "setArmour", [.Int(armour)])
+}
+
+pub fn set_proofs(player: i32, flags: i64) -> bool needs { engine.Host } {
+        action(player, "setProofs", [.Int(flags)])
+}
+
+pub fn give_weapon(player: i32, weapon: engine.Value, ammo: i64, equip: bool) -> bool needs { engine.Host } {
+        action(player, "giveWeapon", [weapon.clone(), .Int(ammo), .Bool(equip)])
+}
+
+pub fn allow_weapon(player: i32, weapon: engine.Value, allow: bool) -> bool needs { engine.Host } {
+        action(player, "allowWeapon", [weapon.clone(), .Bool(allow)])
+}
+
+pub fn remove_weapon(player: i32, weapon: engine.Value) -> bool needs { engine.Host } {
+        action(player, "removeWeapon", [weapon.clone()])
+}
+
+pub fn remove_all_weapons(player: i32) -> bool needs { engine.Host } {
+        action(player, "removeAllWeapons", [])
+}
+
+pub fn set_ammo(player: i32, weapon: engine.Value, ammo: i64) -> bool needs { engine.Host } {
+        action(player, "setAmmo", [weapon.clone(), .Int(ammo)])
+}
+
+pub fn state(player: i32) -> Option<State> needs { engine.Host } {
+        let s = engine.ask_service("players.state", [.Int(player.to_i64())]) ?? .Nil
+        if !s.is_map() {
+                let _ = engine.set_error("not-found")
+                return Option.None
+        }
+        engine.succeed()
+        .Some(State {
+                position: s.get("position").as_vector3()
+                heading: s.get("heading").as_float().to_f32()
+                health: s.get("health").as_int()
+                armour: s.get("armour").as_int()
+                model: s.get("model").as_int()
+                weapon: s.get("weapon").as_int()
+                ammo: s.get("ammo").as_int()
+                clip: s.get("clip").as_int()
+                dead: s.get("dead").as_bool()
+                in_vehicle: s.get("inVehicle").as_bool()
+                seat: s.get("seat").as_int()
+                vehicle_model: s.get("vehicleModel").as_int()
+                vehicle_type: s.get("vehicleType").as_text()
+                last_heard: s.get("lastHeard").as_int()
+        })
+}
+
+pub fn defer_connecting(player: i32) -> bool needs { engine.Host } {
+        action(player, "deferConnecting", [])
+}
+
+pub fn update_connecting(player: i32, text: str) -> bool needs { engine.Host } {
+        action(player, "updateConnecting", [.Text(text.clone())])
+}
+
+pub fn done_connecting(player: i32) -> bool needs { engine.Host } {
+        action(player, "doneConnecting", [])
+}
+
+pub fn refuse_connecting(player: i32, reason: str) -> bool needs { engine.Host } {
+        action(player, "refuseConnecting", [.Text(reason.clone())])
+}
+
+priv fn typed(name: str) -> u64 needs { engine.Host } {
+        engine.listen(0, false, engine.heard(name), .Typed)
+}
+
+pub fn on_connecting() -> u64 needs { engine.Host } {
+        typed("playerConnecting")
+}
+
+pub fn on_joining() -> u64 needs { engine.Host } {
+        typed("playerJoining")
+}
+
+pub fn on_spawned() -> u64 needs { engine.Host } {
+        typed("playerSpawned")
+}
+
+pub fn on_dropped() -> u64 needs { engine.Host } {
+        typed("playerDropped")
+}
+
+pub fn on_model_change() -> u64 needs { engine.Host } {
+        typed("playerModelChange")
+}
+
+pub fn on_weapon_change() -> u64 needs { engine.Host } {
+        typed("weaponChange")
+}
+
+pub fn on_enter_vehicle() -> u64 needs { engine.Host } {
+        typed("playerEnterVehicle")
+}
+
+pub fn on_left_vehicle() -> u64 needs { engine.Host } {
+        typed("playerLeftVehicle")
+}
+
+pub fn on_change_vehicle_seat() -> u64 needs { engine.Host } {
+        typed("playerChangeVehicleSeat")
+}
+
+pub fn on_damaged() -> u64 needs { engine.Host } {
+        typed("playerDamaged")
+}
+
+pub fn on_death() -> u64 needs { engine.Host } {
+        typed("playerDeath")
+}
+
+pub fn on_respawn() -> u64 needs { engine.Host } {
+        typed("playerRespawn")
+}
+
+pub fn on_waypoint_created() -> u64 needs { engine.Host } {
+        typed("waypointCreated")
+}
+
+pub fn on_waypoint_reached() -> u64 needs { engine.Host } {
+        typed("waypointReached")
+}
+
+pub fn on_waypoint_removed() -> u64 needs { engine.Host } {
+        typed("waypointRemoved")
+}
+
+namespace engine.colshapes
+
+pub fn create_sphere(center: engine.Vector3, radius: f32) -> Option<i64> needs { engine.Host } {
+        let colshape = engine.ask("colshapes", "createSphere", [.Float(center.x.to_f64()), .Float(center.y.to_f64()), .Float(center.z.to_f64()), .Float(radius.to_f64())]).as_int()
+        if colshape > 0 {
+                engine.succeed()
+                return .Some(colshape)
+        }
+        let _ = engine.set_error("invalid")
+        Option.None
+}
+
+pub fn destroy(colshape: i64) -> bool needs { engine.Host } {
+        engine.ok(engine.ask("colshapes", "destroy", [.Int(colshape)]).as_bool(), "not-found")
+}
+
+pub fn exists(colshape: i64) -> bool needs { engine.Host } {
+        engine.ask("colshapes", "exists", [.Int(colshape)]).as_bool()
+}
+
+pub fn is_inside(colshape: i64, player: i32) -> bool needs { engine.Host } {
+        engine.ask("colshapes", "isInside", [.Int(colshape), .Int(player.to_i64())]).as_bool()
+}
+
+pub fn on_enter() -> u64 needs { engine.Host } {
+        engine.listen(0, false, engine.heard("playerEnterColshape"), .Typed)
+}
+
+pub fn on_exit() -> u64 needs { engine.Host } {
+        engine.listen(0, false, engine.heard("playerLeftColshape"), .Typed)
+}
+
+namespace engine.db
+
+pub struct Changes { pub changes: i64, pub last_id: i64 }
+
+pub struct Statement { pub sql: str, pub parameters: Vec<engine.Value> = [] }
+
+pub struct Outcome { pub changes: i64, pub last_id: i64, pub rows: Vec<engine.Value> }
+
+priv fn statement(sql: str, parameters: [engine.Value]) -> Vec<engine.Value> {
+        let all = Vec.new<engine.Value>()
+        all.push(.Text(sql.clone()))
+        for p in parameters {
+                all.push(p.clone())
+        }
+        all
+}
+
+pub fn changes_of(v: engine.Value) -> Changes {
+        Changes { changes: v.get("changes").as_int(), last_id: v.get("lastId").as_int() }
+}
+
+pub fn rows_of(v: engine.Value) -> Vec<engine.Value> {
+        let out = Vec.new<engine.Value>()
+        for row in v.items() {
+                if row.is_map() {
+                        out.push(row.clone())
+                }
+        }
+        out
+}
+
+priv fn statements(list: [Statement]) -> engine.Value {
+        let out = Vec.new<engine.Value>()
+        for each in list {
+                out.push(.Array(statement(each.sql, each.parameters)))
+        }
+        .Array(move out)
+}
+
+pub fn outcomes_of(v: engine.Value) -> Vec<Outcome> {
+        let out = Vec.new<Outcome>()
+        for entry in v.items() {
+                let c = changes_of(entry)
+                out.push(Outcome { changes: c.changes, last_id: c.last_id, rows: rows_of(entry.get("rows")) })
+        }
+        out
+}
+
+pub fn query(sql: str, parameters: [engine.Value]) -> Option<Vec<engine.Value>> needs { engine.Host } {
+        let .Some(answer) = engine.ask_service("db.query", statement(sql, parameters)) else { return Option.None }
+        .Some(rows_of(answer))
+}
+
+pub fn execute(sql: str, parameters: [engine.Value]) -> Option<Changes> needs { engine.Host } {
+        let .Some(answer) = engine.ask_service("db.execute", statement(sql, parameters)) else { return Option.None }
+        .Some(changes_of(answer))
+}
+
+pub fn scalar(sql: str, parameters: [engine.Value]) -> Option<engine.Value> needs { engine.Host } {
+        engine.ask_service("db.scalar", statement(sql, parameters))
+}
+
+pub fn transaction(list: [Statement]) -> Option<Vec<Outcome>> needs { engine.Host } {
+        let .Some(answer) = engine.ask_service("db.transaction", [statements(list)]) else { return Option.None }
+        .Some(outcomes_of(answer))
+}
+
+pub fn later(action: str, move args: Vec<engine.Value>) -> u64 needs { engine.Host } {
+        engine.hear("@db")
+        args.insert(0, .Text(action.clone())) ?? {}
+        let id = engine.ask_service("db.start", args) ?? .Nil
+        if !id.is_number() {
+                let event = engine.next_id()
+                engine.ready(engine.answered(event, false, .Nil, "error", engine.get_last_error() ?? "the database gave no call id"))
+                return event
+        }
+        engine.wait_on(id.as_int(), .Job)
+}
+
+pub fn query_async(sql: str, parameters: [engine.Value]) -> u64 needs { engine.Host } {
+        later("query", statement(sql, parameters))
+}
+
+pub fn execute_async(sql: str, parameters: [engine.Value]) -> u64 needs { engine.Host } {
+        later("execute", statement(sql, parameters))
+}
+
+pub fn scalar_async(sql: str, parameters: [engine.Value]) -> u64 needs { engine.Host } {
+        later("scalar", statement(sql, parameters))
+}
+
+pub fn transaction_async(list: [Statement]) -> u64 needs { engine.Host } {
+        later("transaction", [statements(list)])
+}
+
+namespace engine.kvp
+
+pub fn get(key: str) -> engine.Value needs { engine.Host } {
+        engine.service("kvp.get", [.Text(key.clone())])
+}
+
+pub fn set(key: str, value: engine.Value) -> bool needs { engine.Host } {
+        engine.ask_service("kvp.set", [.Text(key.clone()), value.clone()]) is .Some(_)
+}
+
+pub fn remove(key: str) -> bool needs { engine.Host } {
+        let removed = engine.ask_service("kvp.delete", [.Text(key.clone())]) ?? .Nil
+        removed.as_bool()
+}
+
+pub fn keys(prefix: str) -> Vec<str> needs { engine.Host } {
+        engine.service("kvp.keys", [.Text(prefix.clone())]).texts()
+}
+
+pub fn get_async(key: str) -> u64 needs { engine.Host } {
+        engine.db.later("kvp.get", [.Text(key.clone())])
+}
+
+pub fn set_async(key: str, value: engine.Value) -> u64 needs { engine.Host } {
+        engine.db.later("kvp.set", [.Text(key.clone()), value.clone()])
+}
+
+pub fn remove_async(key: str) -> u64 needs { engine.Host } {
+        engine.db.later("kvp.delete", [.Text(key.clone())])
+}
+
+pub fn keys_async(prefix: str) -> u64 needs { engine.Host } {
+        engine.db.later("kvp.keys", [.Text(prefix.clone())])
+}

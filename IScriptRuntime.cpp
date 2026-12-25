@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <utility>
+#include <sys/random.h>
 
 const IScriptHost * g_host = nullptr;
 
@@ -409,6 +411,55 @@ namespace
                 return nullptr;
         }
 
+        wasm_trap_t * Keep(void * env, wasmtime_caller_t *, const wasmtime_val_t * args, size_t, wasmtime_val_t *, size_t)
+        {
+                if (args[0].of.i32 < 0 || args[0].of.i32 > 1)
+                {
+                        return Trap("engine.keep was given a slot other than 0 or 1");
+                }
+                ((WasmModule *)env)->kept[args[0].of.i32] = args[1].of.i64;
+                return nullptr;
+        }
+
+        wasm_trap_t * Kept(void * env, wasmtime_caller_t *, const wasmtime_val_t * args, size_t, wasmtime_val_t * results, size_t)
+        {
+                if (args[0].of.i32 < 0 || args[0].of.i32 > 1)
+                {
+                        return Trap("engine.kept was given a slot other than 0 or 1");
+                }
+                results[0] = I64(((WasmModule *)env)->kept[args[0].of.i32]);
+                return nullptr;
+        }
+
+        wasm_trap_t * Random(void *, wasmtime_caller_t * caller, const wasmtime_val_t * args, size_t, wasmtime_val_t * results, size_t)
+        {
+                uint8_t * buffer = U32(args[1]) <= 65536 ? At(caller, U32(args[0]), U32(args[1])) : nullptr;
+                if (!buffer)
+                {
+                        return Trap("engine.random was given a buffer over 64 KB, or outside the module's memory");
+                }
+                size_t filled = 0;
+                while (filled < U32(args[1]))
+                {
+                        ssize_t got = getrandom(buffer + filled, U32(args[1]) - filled, 0);
+                        if (got <= 0)
+                        {
+                                return Trap("engine.random couldn't read the system's random source");
+                        }
+                        filled += (size_t)got;
+                }
+                results[0] = I32((int32_t)filled);
+                return nullptr;
+        }
+
+        wasm_trap_t * ClockMs(void *, wasmtime_caller_t *, const wasmtime_val_t * args, size_t, wasmtime_val_t * results, size_t)
+        {
+                timespec now{};
+                clock_gettime(args[0].of.i32 != 0 ? CLOCK_REALTIME : CLOCK_MONOTONIC, &now);
+                results[0] = I64((int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000);
+                return nullptr;
+        }
+
         wasm_trap_t * OutOfMemory(void * env, wasmtime_caller_t *, const wasmtime_val_t *, size_t, wasmtime_val_t *, size_t)
         {
                 ((WasmModule *)env)->outOfMemory = true;
@@ -523,7 +574,10 @@ namespace
                 wasmtime_linker_allow_shadowing(linker, true);
                 wasmtime_error_t * failed = wasmtime_linker_define_wasi(linker);
                 failed = failed ? failed : wasmtime_context_set_wasi(context, wasi_config_new());
-                failed = failed ? failed : wasmtime_linker_define_func(linker, "engine", 6, "log", 3, logType, WorkerLog, worker.get(), nullptr);
+                for (const char * space : { "engine", "env" })
+                {
+                        failed = failed ? failed : wasmtime_linker_define_func(linker, space, strlen(space), "log", 3, logType, WorkerLog, worker.get(), nullptr);
+                }
                 failed = failed ? failed : wasmtime_linker_define_func(linker, "wasi_snapshot_preview1", 22, "fd_write", 8, FdWriteType(), WorkerFdWrite, worker.get(), nullptr);
                 failed = failed ? failed : wasmtime_linker_define_unknown_imports_as_traps(linker, code);
                 wasmtime_instance_t instance{};
@@ -534,7 +588,7 @@ namespace
                 }
                 wasmtime_extern_t initialize, memory, alloc, entry;
                 bool linked = !failed && !trap && wasmtime_instance_export_get(context, &instance, "memory", 6, &memory) && memory.kind == WASMTIME_EXTERN_MEMORY && wasmtime_instance_export_get(context, &instance, "__engine_alloc", 14, &alloc) && alloc.kind == WASMTIME_EXTERN_FUNC && wasmtime_instance_export_get(context, &instance, function.data(), function.size(), &entry) && entry.kind == WASMTIME_EXTERN_FUNC;
-                if (linked && wasmtime_instance_export_get(context, &instance, "_initialize", 11, &initialize) && initialize.kind == WASMTIME_EXTERN_FUNC)
+                if (linked && (wasmtime_instance_export_get(context, &instance, "_initialize", 11, &initialize) || wasmtime_instance_export_get(context, &instance, "__wasm_call_ctors", 17, &initialize)) && initialize.kind == WASMTIME_EXTERN_FUNC)
                 {
                         failed = wasmtime_func_call(context, &initialize.of.func, nullptr, 0, nullptr, 0, &trap);
                         linked = !failed && !trap;
@@ -766,6 +820,10 @@ namespace
                 { "worker_poll", { WASM_I32 }, { WASM_I32 }, WorkerPoll },
                 { "process_start", { WASM_I32, WASM_I32 }, { WASM_I32 }, ProcessStart },
                 { "process_poll", { WASM_I32 }, { WASM_I32 }, ProcessPoll },
+                { "keep", { WASM_I32, WASM_I64 }, {}, Keep },
+                { "kept", { WASM_I32 }, { WASM_I64 }, Kept },
+                { "random", { WASM_I32, WASM_I32 }, { WASM_I32 }, Random },
+                { "clock", { WASM_I32 }, { WASM_I64 }, ClockMs },
         };
 }
 
@@ -902,7 +960,7 @@ bool WasmModule::Call(const wasmtime_func_t & function, const wasmtime_val_t * a
         return false;
 }
 
-WasmScriptRuntime::WasmScriptRuntime(ScriptResource * owner, const ScriptResourceInfo & described) : resource(owner), info(described), name(described.name), root(described.root), sdk(std::string(g_host->folder) + "/game"), cache(std::string(g_host->folder) + "/cache/" + described.name), memoryMost(std::clamp<int64_t>((int64_t)described.memoryMax, 16ll * 1024 * 1024, 4ll * 1024 * 1024 * 1024))
+WasmScriptRuntime::WasmScriptRuntime(ScriptResource * owner, const ScriptResourceInfo & described) : resource(owner), info(described), name(described.name), root(described.root), sdk(std::string(g_host->folder) + "/game/cpp"), bloodSdk(std::string(g_host->folder) + "/game/blood"), cache(std::string(g_host->folder) + "/cache/webassembly"), bloodCache(std::string(g_host->folder) + "/cache/blood"), memoryMost(std::clamp<int64_t>((int64_t)described.memoryMax, 16ll * 1024 * 1024, 4ll * 1024 * 1024 * 1024))
 {
 }
 
@@ -1038,7 +1096,10 @@ bool WasmScriptRuntime::Instantiate(const std::shared_ptr<WasmModule> & module)
         for (size_t i = 0; i < sizeof(IMPORTS) / sizeof(IMPORTS[0]) && !failed; i++)
         {
                 types[i] = types[i] ? types[i] : FunctionType(IMPORTS[i].params, IMPORTS[i].results);
-                failed = wasmtime_linker_define_func(module->linker, "engine", 6, IMPORTS[i].name, strlen(IMPORTS[i].name), types[i], IMPORTS[i].callback, module.get(), nullptr);
+                for (const char * space : { "engine", "env" })
+                {
+                        failed = failed ? failed : wasmtime_linker_define_func(module->linker, space, strlen(space), IMPORTS[i].name, strlen(IMPORTS[i].name), types[i], IMPORTS[i].callback, module.get(), nullptr);
+                }
         }
         failed = failed ? failed : wasmtime_linker_define_func(module->linker, "wasi_snapshot_preview1", 22, "fd_write", 8, FdWriteType(), ModuleFdWrite, module.get(), nullptr);
         wasm_trap_t * trap = nullptr;
@@ -1076,7 +1137,7 @@ bool WasmScriptRuntime::Instantiate(const std::shared_ptr<WasmModule> & module)
         }
         module->memory = memory.of.memory;
         wasmtime_func_t initialize;
-        if (exported("_initialize", initialize) && !module->Call(initialize, nullptr, 0, nullptr, 0, "_initialize", true))
+        if ((exported("_initialize", initialize) || exported("__wasm_call_ctors", initialize)) && !module->Call(initialize, nullptr, 0, nullptr, 0, "_initialize", true))
         {
                 return false;
         }
@@ -1098,46 +1159,66 @@ bool WasmScriptRuntime::LoadFile(const char * file)
 bool WasmScriptRuntime::Finish()
 {
         bool all = true;
+        bool bloodDone = false;
         for (const std::string & file : files)
         {
-                if (file.ends_with(".h") || file.ends_with(".hpp"))
+                if (file.ends_with(".h") || file.ends_with(".hpp") || (file.ends_with(".blood") && bloodDone))
                 {
                         continue;
                 }
                 int64_t began = Clock();
                 bool compiledNow = false;
                 std::string stem = std::filesystem::path(file).replace_extension().string();
+                std::string key = name + "." + stem;
+                std::replace(key.begin(), key.end(), '/', '.');
+                std::string compiledStem = (file.ends_with(".blood") ? bloodCache : cache) + "/" + key;
                 std::string path = root + "/" + file;
                 std::string wasmFile = path;
                 std::string folder = root;
                 if (file.ends_with(".wasm"))
                 {
                         std::error_code error;
-                        if (std::filesystem::exists(root + "/" + stem + ".cpp", error))
+                        if (std::filesystem::exists(root + "/" + stem + ".cpp", error) || std::filesystem::exists(root + "/" + stem + ".blood", error))
                         {
                                 continue;
                         }
                 }
                 else
                 {
-                        std::string text;
-                        if (!g_host->OpenFile(resource, file.c_str(), Collect, &text))
+                        bool blood = file.ends_with(".blood");
+                        std::vector<std::string> sources;
+                        if (blood)
                         {
-                                Trace(SCRIPT_LEVEL_ERROR, file + " couldn't be read");
-                                all = false;
-                                continue;
+                                bloodDone = true;
+                                for (const std::string & each : files)
+                                {
+                                        if (each.ends_with(".blood"))
+                                        {
+                                                sources.push_back(root + "/" + each);
+                                        }
+                                }
                         }
-                        if (!HasCppEntry(text))
+                        else
                         {
-                                continue;
+                                std::string text;
+                                if (!g_host->OpenFile(resource, file.c_str(), Collect, &text))
+                                {
+                                        Trace(SCRIPT_LEVEL_ERROR, file + " couldn't be read");
+                                        all = false;
+                                        continue;
+                                }
+                                if (!HasCppEntry(text))
+                                {
+                                        continue;
+                                }
                         }
-                        wasmFile = cache + "/" + stem + ".wasm";
-                        folder = cache;
-                        if (!WasmIsCurrent(wasmFile, sdk))
+                        wasmFile = compiledStem + ".wasm";
+                        folder = blood ? bloodCache : cache;
+                        if (!(blood ? BloodIsCurrent(wasmFile, bloodSdk) : WasmIsCurrent(wasmFile, sdk)))
                         {
                                 Trace(SCRIPT_LEVEL_INFO, "Compiling " + file);
                                 std::string log;
-                                bool compiled = CompileCpp(path, wasmFile, root, sdk, log);
+                                bool compiled = blood ? CompileBlood(sources, wasmFile, root, bloodSdk, log) : CompileCpp(path, wasmFile, root, sdk, log);
                                 while (!log.empty() && log.back() == '\n')
                                 {
                                         log.pop_back();
@@ -1155,9 +1236,12 @@ bool WasmScriptRuntime::Finish()
                         }
                 }
                 std::string why;
-                wasmtime_module_t * code = LoadWasmFile(wasmFile, folder, cache + "/" + stem, why);
+                wasmtime_module_t * code = LoadWasmFile(wasmFile, folder, compiledStem, why);
                 std::error_code touched;
-                std::filesystem::last_write_time(cache, std::filesystem::file_time_type::clock::now(), touched);
+                if (!file.ends_with(".wasm"))
+                {
+                        std::filesystem::last_write_time(wasmFile, std::filesystem::file_time_type::clock::now(), touched);
+                }
                 if (!code)
                 {
                         Trace(SCRIPT_LEVEL_ERROR, why);
@@ -1331,7 +1415,7 @@ bool WasmScriptRuntime::Listens(ScriptChannel channel, std::string_view event, b
 
 namespace
 {
-        const char * const EXTENSIONS[] = { ".cpp", ".wasm", ".h", ".hpp" };
+        const char * const EXTENSIONS[] = { ".cpp", ".blood", ".wasm", ".h", ".hpp" };
 
         const IScriptRuntime RUNTIME = {
                 "WebAssembly",
@@ -1366,22 +1450,56 @@ extern "C" __attribute__((visibility("default"))) const IScriptRuntime * ScriptP
         std::error_code error;
         std::filesystem::create_directories(cache, error);
         std::filesystem::permissions(cache, std::filesystem::perms::owner_all, std::filesystem::perm_options::replace, error);
-        std::vector<std::filesystem::directory_entry> folders;
         for (const auto & entry : std::filesystem::directory_iterator(cache, error))
         {
-                if (entry.is_directory(error))
+                std::string name = entry.path().filename().string();
+                if (name != "webassembly" && name != "blood")
                 {
-                        folders.push_back(entry);
+                        std::filesystem::remove_all(entry.path(), error);
                 }
         }
-        std::sort(folders.begin(), folders.end(), [](const auto & a, const auto & b) { std::error_code ignored; return a.last_write_time(ignored) > b.last_write_time(ignored); });
-        for (size_t i = 64; i < folders.size(); i++)
+        for (const char * kind : { "webassembly", "blood" })
         {
-                std::filesystem::remove_all(folders[i].path(), error);
+                std::filesystem::path folder = cache / kind;
+                std::filesystem::create_directories(folder, error);
+                std::map<std::string, std::filesystem::file_time_type> newest;
+                std::vector<std::pair<std::string, std::filesystem::path>> owned;
+                for (const auto & entry : std::filesystem::directory_iterator(folder, error))
+                {
+                        std::string name = entry.path().filename().string();
+                        size_t wasm = name.find(".wasm");
+                        size_t dash = name.rfind('-');
+                        std::string key = name.ends_with(".cwasm") && dash != std::string::npos ? name.substr(0, dash) : wasm != std::string::npos ? name.substr(0, wasm) : std::string();
+                        if (key.empty() || name.starts_with("engine-"))
+                        {
+                                continue;
+                        }
+                        std::filesystem::file_time_type at = entry.last_write_time(error);
+                        newest[key] = std::max(newest.count(key) ? newest[key] : at, at);
+                        owned.emplace_back(key, entry.path());
+                }
+                std::vector<std::pair<std::filesystem::file_time_type, std::string>> order;
+                for (const auto & [key, at] : newest)
+                {
+                        order.emplace_back(at, key);
+                }
+                std::sort(order.begin(), order.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+                std::set<std::string> dropped;
+                for (size_t i = 64; i < order.size(); i++)
+                {
+                        dropped.insert(order[i].second);
+                }
+                for (const auto & [key, path] : owned)
+                {
+                        if (dropped.count(key))
+                        {
+                                std::filesystem::remove(path, error);
+                        }
+                }
         }
         if (LandlockAbi() < 1)
         {
-                std::string text = "The WebAssembly runtime can't compile C++ files: the kernel has no Landlock (Linux 5.13 or later); prebuilt .wasm files still load";
+                std::string text = "The WebAssembly runtime can't compile C++ or Blood files: the kernel has no Landlock (Linux 5.13 or later); prebuilt .wasm files still load";
                 g_host->EngineLog("scripting", SCRIPT_LEVEL_WARNING, text.data(), text.size());
         }
         return &RUNTIME;

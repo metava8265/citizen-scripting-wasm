@@ -1,0 +1,1200 @@
+namespace engine
+
+pub struct RateLimit { pub per_second: f64, pub burst: Option<f64> = .None, pub notify: bool = false }
+
+pub struct ResourceInfo { pub name: str, pub state: str }
+
+pub struct CreateEntityOptions { pub heading: f32 = 0.0, pub owner: Option<i32> = .None, pub dimension: Option<i32> = .None }
+
+pub struct EntityQueryOptions { pub types: Vec<str> = [], pub dimension: Option<i32> = .None, pub max_radius: f32 = 0.0 }
+
+pub struct EntitySyncState {
+        pub coords: Vector3
+        pub rotation: Vector3
+        pub heading: f32
+        pub engine_health: Option<f32> = .None
+        pub body_health: Option<f32> = .None
+        pub petrol_tank_health: Option<f32> = .None
+        pub dirt_level: Option<f32> = .None
+        pub wrecked: Option<bool> = .None
+}
+
+@derive(Copy) pub struct VehicleModSlot { pub kind: i64, pub index: i64, pub count: i64 }
+
+pub struct VehicleMods { pub kit: i64 = 0, pub wheel_type: i64 = -1, pub turbo: bool = false, pub tire_smoke: bool = false, pub xenon: bool = false, pub slots: Vec<VehicleModSlot> = [] }
+
+pub struct VehicleProperties {
+        pub model: u32
+        pub plate: str
+        pub plate_style: i64
+        pub window_tint: i64
+        pub livery: i64
+        pub primary_color: i64
+        pub secondary_color: i64
+        pub pearlescent_color: i64
+        pub wheel_color: i64
+        pub mods: VehicleMods
+}
+
+@derive(Copy) pub struct VehicleOccupant { pub seat: i64, pub ped: i64 }
+
+pub struct MetaFilter { pub scope: Option<str> = .None, pub key: Option<str> = .None, pub target: Option<i64> = .None }
+
+priv fn missing<T>(code: str) -> Option<T> needs { Host } {
+        let _ = set_error(code)
+        Option.None
+}
+
+priv fn found<T>(move value: T) -> Option<T> needs { Host } {
+        succeed()
+        .Some(move value)
+}
+
+priv fn send(target: i32, player: i32, name: str, payload: [u8], raw: bool) -> bool needs { Host } {
+        Host.send(target, player, name, payload, flag(raw)) != 0
+}
+
+priv fn send_to(resource: str, name: str, payload: [u8], raw: bool) -> bool needs { Host } {
+        ok(Host.send_to(resource, name, payload, flag(raw)) != 0, "invalid")
+}
+
+priv fn add_limited(call: bool, name: str, notify: bool) needs { Host } {
+        let h = Host.kept(0)
+        let s = std.hot.box_take<Sdk>(h)
+        defer { std.hot.box_put<Sdk>(h, move s) }
+        s.limited.retain { l => !(l.0 == call && l.1 == name) }
+        if notify {
+                s.limited.push((call, name.clone()))
+        }
+}
+
+priv fn limit_value(limit: Option<RateLimit>) -> (Value, Value, bool) {
+        if limit is .Some(l) { (.Float(l.per_second), Value.maybe_float(l.burst), l.notify) } else { (.Nil, .Nil, false) }
+}
+
+priv fn event_limit(name: str, limit: Option<RateLimit>) needs { Host } {
+        if limit is .Some(l) {
+                let _ = service("events.limit", [.Text(name.clone()), .Float(l.per_second), Value.maybe_float(l.burst), .Bool(l.notify)])
+                add_limited(false, name, l.notify)
+                if l.notify {
+                        hear("@rpc")
+                }
+        }
+}
+
+pub fn player_exists(player: i32) -> bool needs { Host } {
+        player > 0 && ask("players", "exists", [.Int(player.to_i64())]).as_bool()
+}
+
+pub fn on(name: str) -> u64 needs { Host } {
+        listen(0, false, heard(name), .Plain)
+}
+
+pub fn once(name: str) -> u64 needs { Host } {
+        listen(0, false, heard(name), .Once)
+}
+
+pub fn off(id: u64) -> bool needs { Host } {
+        unlisten(id)
+}
+
+pub fn wait_for(name: str, timeout_ms: Option<u64>) -> u64 needs { Host } {
+        let id = listen(0, false, heard(name), .Waiting)
+        if timeout_ms is .Some(ms) {
+                let _ = schedule(ms, false, .Expire { wait: id })
+        }
+        id
+}
+
+pub fn emit(name: str, args: [Value]) -> bool needs { Host } {
+        sent(send(0, 0, name, pack_args(args), false))
+}
+
+pub fn on_client(name: str, limit: Option<RateLimit>) -> u64 needs { Host } {
+        let id = listen(1, false, name, .Plain)
+        event_limit(name, limit)
+        id
+}
+
+pub fn on_raw(name: str) -> u64 needs { Host } {
+        listen(0, true, heard(name), .Plain)
+}
+
+pub fn on_client_raw(name: str, limit: Option<RateLimit>) -> u64 needs { Host } {
+        let id = listen(1, true, name, .Plain)
+        event_limit(name, limit)
+        id
+}
+
+pub fn emit_raw(name: str, bytes: [u8]) -> bool needs { Host } {
+        sent(send(0, 0, name, bytes, true))
+}
+
+pub fn emit_client_raw(player: i32, name: str, bytes: [u8]) -> bool needs { Host } {
+        ok(player_exists(player) && send(1, player, name, bytes, true), "not-found")
+}
+
+pub fn emit_all_clients_raw(name: str, bytes: [u8]) -> bool needs { Host } {
+        sent(send(2, 0, name, bytes, true))
+}
+
+pub fn emit_to(resource: str, name: str, args: [Value]) -> bool needs { Host } {
+        send_to(resource, name, pack_args(args), false)
+}
+
+pub fn emit_to_raw(resource: str, name: str, bytes: [u8]) -> bool needs { Host } {
+        send_to(resource, name, bytes, true)
+}
+
+pub fn emit_clients(targets: [i32], name: str, args: [Value]) -> bool needs { Host } {
+        let packed = pack_args(args)
+        let any = false
+        for player in targets {
+                if player_exists(player) && send(1, player, name, packed, false) {
+                        any = true
+                }
+        }
+        ok(any, "not-found")
+}
+
+pub fn emit_client(player: i32, name: str, args: [Value]) -> bool needs { Host } {
+        emit_clients([player], name, args)
+}
+
+pub fn get_players() -> Vec<i32> needs { Host } {
+        let out = Vec.new<i32>()
+        for id in service("players.all", []).items() {
+                out.push(id.as_int().to_i32())
+        }
+        out
+}
+
+pub fn emit_all_clients(name: str, args: [Value]) -> u64 needs { Host } {
+        let _ = send(2, 0, name, pack_args(args), false)
+        get_players().len()
+}
+
+pub fn notify_players(targets: [i32], text: str) -> bool needs { Host } {
+        if text.len() == 0 || text.len() > 255 {
+                return set_error("invalid")
+        }
+        let any = false
+        for player in targets {
+                if player > 0 && ask("players", "notify", [.Int(player.to_i64()), .Text(text.clone())]).as_bool() {
+                        any = true
+                }
+        }
+        ok(any, "not-found")
+}
+
+pub fn notify(target: i32, text: str) -> bool needs { Host } {
+        if target == -1 {
+                notify_players(get_players(), text)
+        } else {
+                notify_players([target], text)
+        }
+}
+
+priv fn add_rpc(name: str, raw: bool) needs { Host } {
+        let h = Host.kept(0)
+        let s = std.hot.box_take<Sdk>(h)
+        defer { std.hot.box_put<Sdk>(h, move s) }
+        s.rpcs.push((name.clone(), raw))
+}
+
+priv fn register_rpc(name: str, raw: bool, limit: Option<RateLimit>) -> bool needs { Host } {
+        if rpc_raw(name) is .Some(_) {
+                return set_error("exists")
+        }
+        let (per_second, burst, notify) = limit_value(limit)
+        let registered = ask_service("rpc.register", [.Text(name.clone()), .Bool(raw), per_second, burst, .Bool(notify)]) ?? .Nil
+        if !registered.as_bool() {
+                return set_error("exists")
+        }
+        add_rpc(name, raw)
+        if limit is .Some(l) {
+                add_limited(true, name, l.notify)
+        }
+        hear("@rpc")
+        true
+}
+
+pub fn on_call(name: str, limit: Option<RateLimit>) -> bool needs { Host } {
+        register_rpc(name, false, limit)
+}
+
+pub fn on_call_raw(name: str, limit: Option<RateLimit>) -> bool needs { Host } {
+        register_rpc(name, true, limit)
+}
+
+priv fn drop_rpc(name: str) -> bool needs { Host } {
+        let h = Host.kept(0)
+        let s = std.hot.box_take<Sdk>(h)
+        defer { std.hot.box_put<Sdk>(h, move s) }
+        s.limited.retain { l => !(l.0 && l.1 == name) }
+        let before = s.rpcs.len()
+        s.rpcs.retain { r => r.0 != name }
+        s.rpcs.len() != before
+}
+
+pub fn off_call(name: str) -> bool needs { Host } {
+        let removed = ask_service("rpc.unregister", [.Text(name.clone())]) ?? .Nil
+        drop_rpc(name) && removed.as_bool()
+}
+
+priv fn rpc_start(which: str, move head: Vec<Value>, payload: [u8]) -> u64 needs { Host } {
+        head.push(Value.bytes(payload))
+        let id = ask_service(which, head) ?? .Nil
+        if !id.is_number() {
+                let event = next_id()
+                ready(answered(event, false, .Nil, "error", "the call got no id"))
+                return event
+        }
+        hear("@rpc")
+        wait_on(id.as_int(), .Call)
+}
+
+priv fn timeout_value(timeout_ms: Option<u64>) -> Value {
+        if timeout_ms is .Some(ms) { .Int(ms.to_i64()) } else { .Nil }
+}
+
+pub fn call_client_raw(player: i32, name: str, bytes: [u8], timeout_ms: Option<u64>) -> u64 needs { Host } {
+        rpc_start("rpc.call", [.Int(player.to_i64()), .Text(name.clone()), timeout_value(timeout_ms), .Bool(true)], bytes)
+}
+
+pub fn call_raw(name: str, bytes: [u8], timeout_ms: Option<u64>) -> u64 needs { Host } {
+        rpc_start("rpc.local", [.Text(name.clone()), timeout_value(timeout_ms), .Bool(true)], bytes)
+}
+
+pub fn call_client(player: i32, name: str, args: [Value], timeout_ms: Option<u64>) -> u64 needs { Host } {
+        rpc_start("rpc.call", [.Int(player.to_i64()), .Text(name.clone()), timeout_value(timeout_ms), .Bool(false)], pack_args(args))
+}
+
+pub fn call(name: str, args: [Value], timeout_ms: Option<u64>) -> u64 needs { Host } {
+        rpc_start("rpc.local", [.Text(name.clone()), timeout_value(timeout_ms), .Bool(false)], pack_args(args))
+}
+
+priv fn log_level() -> u64 needs { Host } {
+        let h = Host.kept(0)
+        let s = std.hot.box_take<Sdk>(h)
+        defer { std.hot.box_put<Sdk>(h, move s) }
+        s.log_level
+}
+
+priv fn line(rank: u64, level: i32, text: str) needs { Host } {
+        if rank >= log_level() {
+                Host.log(level, text)
+        }
+}
+
+pub fn debug(text: str) needs { Host } {
+        line(0, 0, text)
+}
+
+pub fn log(text: str) needs { Host } {
+        line(1, 0, text)
+}
+
+pub fn warn(text: str) needs { Host } {
+        line(2, 1, text)
+}
+
+pub fn error(text: str) needs { Host } {
+        line(3, 2, text)
+}
+
+pub fn describe_all(values: [Value]) -> str {
+        let out = ""
+        for v in values {
+                if out.len() > 0 {
+                        out.push(" ")
+                }
+                out.push(describe(v))
+        }
+        out
+}
+
+const LEVELS: [str; 5] = ["debug", "info", "warn", "error", "off"]
+
+pub fn set_log_level(name: str) -> bool needs { Host } {
+        for i in 0..5 {
+                if LEVELS[i] == name {
+                        let h = Host.kept(0)
+                        let s = std.hot.box_take<Sdk>(h)
+                        s.log_level = i
+                        std.hot.box_put<Sdk>(h, move s)
+                        return true
+                }
+        }
+        set_error("invalid")
+}
+
+pub fn get_log_level() -> str needs { Host } {
+        LEVELS[std.num.min(log_level(), 4)].clone()
+}
+
+pub fn get_resources() -> Vec<ResourceInfo> needs { Host } {
+        let out = Vec.new<ResourceInfo>()
+        for entry in service("resources.list", []).items() {
+                out.push(ResourceInfo { name: entry.at(0).as_text(), state: entry.at(1).as_text() })
+        }
+        out
+}
+
+pub fn get_resource_state(name: str) -> Option<str> needs { Host } {
+        for r in get_resources() {
+                if r.name == name {
+                        return .Some(r.state.clone())
+                }
+        }
+        Option.None
+}
+
+priv fn own_path(path: str) -> bool {
+        let bytes = std.bytes.of_str(path)
+        bytes.len() > 0 && bytes[0] != '/' && bytes[0] != '@' && !(bytes.len() > 1 && bytes[1] == ':') && !std.text.contains(path, "..")
+}
+
+pub fn read_resource_file(path: str) -> Option<Vec<u8>> needs { Host } {
+        let size = if own_path(path) { Host.read_file(path) } else { -1 }
+        if size < 0 {
+                return missing<Vec<u8>>("not-found")
+        }
+        found(take_bytes(size))
+}
+
+pub fn resource_file_exists(path: str) -> bool needs { Host } {
+        read_resource_file(path) is .Some(_)
+}
+
+pub fn read_resource_file_of(resource: str, path: str) -> Option<Vec<u8>> needs { Host } {
+        let file = ask_service("resources.loadFile", [.Text(resource.clone()), .Text(path.clone()), .Bool(true)]) ?? .Nil
+        if file.is_nil() {
+                return missing<Vec<u8>>("not-found")
+        }
+        found(file.as_bytes())
+}
+
+pub fn resource_file_exists_of(resource: str, path: str) -> bool needs { Host } {
+        read_resource_file_of(resource, path) is .Some(_)
+}
+
+pub fn get_uptime() -> i64 needs { Host } {
+        ask("server", "uptime", []).as_int()
+}
+
+pub fn get_hostname() -> str needs { Host } {
+        ask("server", "hostname", []).as_text()
+}
+
+pub fn get_max_players() -> i64 needs { Host } {
+        ask("server", "maxPlayers", []).as_int()
+}
+
+pub fn is_in_world(p: Vector3) -> bool {
+        p.x.is_finite() && p.y.is_finite() && p.z.is_finite() && p.x >= -16000.0 && p.x <= 16000.0 && p.y >= -16000.0 && p.y <= 16000.0 && p.z >= -1000.0 && p.z <= 3000.0
+}
+
+pub fn game_type() -> str {
+        "MP"
+}
+
+pub fn get_tick_count() -> i64 needs { Host } {
+        Host.clock(0)
+}
+
+pub fn now_ms() -> i64 needs { Host } {
+        Host.clock(1)
+}
+
+@overflow(wrap) pub fn hash(name: str) -> u32 {
+        let value: u32 = 0
+        for c in std.bytes.of_str(name) {
+                let lower: u8 = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+                value = value + lower.to_u32()
+                value = value + (value << 10)
+                value = value ^ (value >> 6)
+        }
+        value = value + (value << 3)
+        value = value ^ (value >> 11)
+        value = value + (value << 15)
+        value
+}
+
+pub fn joaat(name: str) -> u32 {
+        hash(name)
+}
+
+pub fn random_bytes(count: u64) -> Option<Vec<u8>> needs { Host } {
+        if count < 1 || count > 65536 {
+                return missing<Vec<u8>>("invalid")
+        }
+        let buffer = std.bytes.Bytes.zeroed(count)
+        let _ = Host.random(mut buffer.slice_mut(0, count))
+        .Some(buffer.into_vec())
+}
+
+pub fn get_player_name(player: i32) -> Option<str> needs { Host } {
+        if !player_exists(player) {
+                return missing<str>("not-found")
+        }
+        found(ask("players", "name", [.Int(player.to_i64())]).as_text())
+}
+
+pub fn get_player_identifier(player: i32, kind: str) -> Option<str> needs { Host } {
+        if !player_exists(player) {
+                return missing<str>("not-found")
+        }
+        if kind != "key" && kind != "name" {
+                return missing<str>("unavailable")
+        }
+        found(ask("players", if kind == "key" { "identifier" } else { "name" }, [.Int(player.to_i64())]).as_text())
+}
+
+pub fn get_player_ped(player: i32) -> Option<i64> needs { Host } {
+        let ped = ask("players", "ped", [.Int(player.to_i64())]).as_int()
+        if ped != 0 { found(ped) } else { missing<i64>("not-found") }
+}
+
+pub fn get_player_dimension(player: i32) -> Option<i64> needs { Host } {
+        if !player_exists(player) {
+                return missing<i64>("not-found")
+        }
+        found(ask("players", "dimension", [.Int(player.to_i64())]).as_int())
+}
+
+pub fn create_entity(kind: str, model: Value, position: Vector3, options: CreateEntityOptions) -> Option<i64> needs { Host } {
+        let code: i64 = if kind == "object" { 1 } else if kind == "vehicle" { 2 } else if kind == "ped" { 3 } else { 0 }
+        let named = if model is .Text(t) { t.len() > 0 } else { model.as_int() != 0 }
+        if code == 0 || !named {
+                return missing<i64>("invalid")
+        }
+        let placed: Option<i64> = .None
+        if options.owner is .Some(owner) {
+                if !player_exists(owner) {
+                        return missing<i64>("not-found")
+                }
+                placed = get_player_dimension(owner)
+                if options.dimension is .Some(d) && placed != .Some(d.to_i64()) {
+                        return missing<i64>("invalid")
+                }
+        }
+        let dimension: Option<i64> = if options.dimension is .Some(d) { .Some(d.to_i64()) } else { placed }
+        let owner_value: Option<i64> = if options.owner is .Some(o) { .Some(o.to_i64()) } else { .None }
+        let id = ask("entities", "create", [.Int(code), model.clone(), .Float(position.x.to_f64()), .Float(position.y.to_f64()), .Float(position.z.to_f64()), .Float(options.heading.to_f64()), Value.maybe_int(dimension), Value.maybe_int(owner_value)]).as_int()
+        if id != 0 { found(id) } else { missing<i64>("invalid") }
+}
+
+pub fn entity_exists(id: i64) -> bool needs { Host } {
+        ask("entities", "exists", [.Int(id)]).as_bool()
+}
+
+pub fn delete_entity(id: i64) -> bool needs { Host } {
+        if !entity_exists(id) {
+                return set_error("not-found")
+        }
+        ok(ask("entities", "destroy", [.Int(id)]).as_bool(), "invalid")
+}
+
+pub fn get_entity_coords(id: i64) -> Option<Vector3> needs { Host } {
+        let at = ask("entities", "position", [.Int(id)]).as_vector3()
+        if at is .Some(v) { found(v) } else { missing<Vector3>("not-found") }
+}
+
+pub fn get_entity_rotation(id: i64) -> Option<Vector3> needs { Host } {
+        let rotation = ask("entities", "rotation", [.Int(id)]).as_vector3()
+        if rotation is .Some(v) { found(v) } else { missing<Vector3>("not-found") }
+}
+
+priv fn heading_of(z: f32) -> f32 {
+        let a = z - (z / 360.0).floor() * 360.0
+        if a >= 360.0 { a - 360.0 } else { a }
+}
+
+pub fn get_entity_heading(id: i64) -> Option<f32> needs { Host } {
+        let .Some(r) = get_entity_rotation(id) else { return Option.None }
+        .Some(heading_of(r.z))
+}
+
+pub fn get_entity_model(id: i64) -> Option<u32> needs { Host } {
+        if !entity_exists(id) {
+                return missing<u32>("not-found")
+        }
+        found(ask("entities", "model", [.Int(id)]).as_int().to_u32())
+}
+
+const TYPES: [str; 9] = ["", "object", "vehicle", "ped", "blip", "marker", "checkpoint", "label", "pickup"]
+
+pub fn get_entity_type(id: i64) -> Option<str> needs { Host } {
+        let kind = ask("entities", "kind", [.Int(id)]).as_int()
+        if kind > 0 && kind < 9 {
+                return found(TYPES[kind.to_u64()].clone())
+        }
+        missing<str>("not-found")
+}
+
+pub fn get_entity_dimension(id: i64) -> Option<i64> needs { Host } {
+        if !entity_exists(id) {
+                return missing<i64>("not-found")
+        }
+        found(ask("entities", "dimension", [.Int(id)]).as_int())
+}
+
+priv fn vehicle_report(id: i64) -> Option<Value> needs { Host } {
+        let answer = ask_service("entities.vehicleReport", [.Int(id)]) ?? .Nil
+        if answer.size() == 2 && answer.at(1).is_map() {
+                return found(answer.at(1))
+        }
+        missing<Value>(if answer.at(0).is_text() { answer.at(0).as_text() } else { "error" })
+}
+
+priv fn vehicle_look(id: i64) -> Option<Value> needs { Host } {
+        let .Some(report) = vehicle_report(id) else { return Option.None }
+        let look = report.get("look")
+        if look.is_map() {
+                return .Some(look)
+        }
+        missing<Value>("unavailable")
+}
+
+priv fn mods_of(look: Value) -> VehicleMods {
+        let slots = Vec.new<VehicleModSlot>()
+        for slot in look.get("slots").items() {
+                slots.push(VehicleModSlot { kind: slot.at(0).as_int(), index: slot.at(1).as_int(), count: slot.at(2).as_int() })
+        }
+        VehicleMods { kit: look.get("kit").as_int(), slots }
+}
+
+priv fn vehicle_setting(id: i64, name: str, values: [Value]) -> bool needs { Host } {
+        let args = Vec.new<Value>()
+        args.push(.Int(id))
+        args.push(.Text(name.clone()))
+        for v in values {
+                args.push(v.clone())
+        }
+        let answer = ask_service("entities.command", args) ?? .Nil
+        if answer.size() != 2 || !answer.at(0).is_text() {
+                return set_error("error")
+        }
+        let code = answer.at(0).as_text()
+        if code == "type" || code == "range" {
+                Host.log(2, "$name: ${answer.at(1).as_text()}")
+                return set_error("invalid")
+        }
+        ok(code == "ok", code)
+}
+
+priv fn entity_state(id: i64) -> Option<Value> needs { Host } {
+        let state = ask_service("entities.state", [.Int(id)]) ?? .Nil
+        if state.is_map() { .Some(state) } else { Option.None }
+}
+
+priv fn ownership(id: i64, change: str, value: Value) -> bool needs { Host } {
+        let code = ask_service("entities.ownership", [.Int(id), .Text(change.clone()), value.clone()]) ?? .Nil
+        let text = if code.is_text() { code.as_text() } else { "error" }
+        ok(text == "ok", text)
+}
+
+priv fn dimension_valid(d: i64) -> bool {
+        d >= 0 && d <= 65535
+}
+
+priv fn types_of(types: [str]) -> i64 {
+        if types.len() == 0 {
+                return 15
+        }
+        let mask: i64 = 0
+        for t in types {
+                if t == "vehicle" {
+                        mask = mask | 1
+                } else if t == "ped" {
+                        mask = mask | 2
+                } else if t == "object" {
+                        mask = mask | 4
+                } else if t == "playerPed" {
+                        mask = mask | 8
+                }
+        }
+        mask
+}
+
+priv fn query(position: Option<Vector3>, radius: f64, types: i64, dimension: Option<i32>) -> Vec<i64> needs { Host } {
+        let d: Option<i64> = if dimension is .Some(n) { .Some(n.to_i64()) } else { .None }
+        let args = if position is .Some(p) {
+                [Value.Float(p.x.to_f64()), .Float(p.y.to_f64()), .Float(p.z.to_f64()), .Float(radius), .Int(types), Value.maybe_int(d)]
+        } else {
+                [Value.Nil, .Nil, .Nil, .Float(radius), .Int(types), Value.maybe_int(d)]
+        }
+        service("entities.query", args).ints()
+}
+
+pub fn get_entity_sync_state(id: i64) -> Option<EntitySyncState> needs { Host } {
+        let .Some(at) = get_entity_coords(id) else { return Option.None }
+        let .Some(rotation) = get_entity_rotation(id) else { return Option.None }
+        let state = EntitySyncState { coords: at, rotation, heading: heading_of(rotation.z) }
+        if get_entity_type(id) == .Some("vehicle") {
+                let answer = ask_service("entities.vehicleReport", [.Int(id)]) ?? .Nil
+                if answer.size() == 2 && answer.at(1).is_map() {
+                        let report = answer.at(1)
+                        state.engine_health = .Some(report.get("engineHealth").as_float().to_f32())
+                        state.body_health = .Some(report.get("bodyHealth").as_float().to_f32())
+                        state.petrol_tank_health = .Some(report.get("petrolTankHealth").as_float().to_f32())
+                        state.dirt_level = .Some(report.get("dirtLevel").as_float().to_f32())
+                        state.wrecked = .Some(report.get("wrecked").as_bool())
+                }
+        }
+        found(move state)
+}
+
+pub fn get_vehicle_properties(id: i64) -> Option<VehicleProperties> needs { Host } {
+        let .Some(report) = vehicle_report(id) else { return Option.None }
+        let look = report.get("look")
+        if !look.is_map() {
+                return missing<VehicleProperties>("unavailable")
+        }
+        found(VehicleProperties {
+                model: report.get("model").as_int().to_u32()
+                plate: look.get("plate").as_text()
+                plate_style: look.get("plateStyle").as_int()
+                window_tint: look.get("windowTint").as_int()
+                livery: look.get("livery").as_int()
+                primary_color: look.get("primaryColor").as_int()
+                secondary_color: look.get("secondaryColor").as_int()
+                pearlescent_color: look.get("pearlescentColor").as_int()
+                wheel_color: look.get("wheelColor").as_int()
+                mods: mods_of(look)
+        })
+}
+
+pub fn get_vehicle_mods(id: i64) -> Option<VehicleMods> needs { Host } {
+        let .Some(look) = vehicle_look(id) else { return Option.None }
+        found(mods_of(look))
+}
+
+priv fn mod_slot(id: i64, slot: i64) -> Option<VehicleModSlot> needs { Host } {
+        if slot < 0 || slot > 49 {
+                return Option.None
+        }
+        let .Some(look) = vehicle_look(id) else { return Option.None }
+        for s in mods_of(look).slots {
+                if s.kind == slot {
+                        return found(s)
+                }
+        }
+        found(VehicleModSlot { kind: slot, index: -1, count: 0 })
+}
+
+pub fn get_vehicle_mod(id: i64, slot: i64) -> Option<i64> needs { Host } {
+        let .Some(s) = mod_slot(id, slot) else { return Option.None }
+        .Some(s.index)
+}
+
+pub fn get_num_vehicle_mods(id: i64, slot: i64) -> Option<i64> needs { Host } {
+        let .Some(s) = mod_slot(id, slot) else { return Option.None }
+        .Some(s.count)
+}
+
+pub fn get_vehicle_number_plate_text(id: i64) -> Option<str> needs { Host } {
+        let .Some(look) = vehicle_look(id) else { return Option.None }
+        found(look.get("plate").as_text())
+}
+
+pub fn get_vehicle_mod_items(id: i64) -> Option<Vec<u32>> needs { Host } {
+        let .Some(report) = vehicle_report(id) else { return Option.None }
+        let items = report.get("modItems")
+        if !items.is_array() {
+                return missing<Vec<u32>>("unavailable")
+        }
+        let out = Vec.new<u32>()
+        for item in items.items() {
+                out.push(item.as_int().to_u32())
+        }
+        found(move out)
+}
+
+pub fn set_vehicle_colors(id: i64, primary: i64, secondary: i64) -> bool needs { Host } {
+        vehicle_setting(id, "colors", [.Int(primary), .Int(secondary)])
+}
+
+pub fn set_vehicle_color_combination(id: i64, index: i64) -> bool needs { Host } {
+        vehicle_setting(id, "colorCombination", [.Int(index)])
+}
+
+pub fn set_vehicle_custom_primary_color(id: i64, color: Value) -> bool needs { Host } {
+        vehicle_setting(id, "customPrimaryColor", [color.clone()])
+}
+
+pub fn set_vehicle_custom_secondary_color(id: i64, color: Value) -> bool needs { Host } {
+        vehicle_setting(id, "customSecondaryColor", [color.clone()])
+}
+
+pub fn set_vehicle_dirt_level(id: i64, level: f32) -> bool needs { Host } {
+        vehicle_setting(id, "dirtLevel", [.Float(level.to_f64())])
+}
+
+pub fn set_vehicle_body_health(id: i64, health: f32) -> bool needs { Host } {
+        vehicle_setting(id, "bodyHealth", [.Float(health.to_f64())])
+}
+
+pub fn set_vehicle_engine_health(id: i64, health: f32) -> bool needs { Host } {
+        vehicle_setting(id, "engineHealth", [.Float(health.to_f64())])
+}
+
+pub fn set_vehicle_petrol_tank_health(id: i64, health: f32) -> bool needs { Host } {
+        vehicle_setting(id, "petrolTankHealth", [.Float(health.to_f64())])
+}
+
+pub fn set_vehicle_tyre_burst(id: i64, tyre: i64, on_rim: bool) -> bool needs { Host } {
+        vehicle_setting(id, "tyre", [.Int(tyre), .Int(if on_rim { 2 } else { 1 })])
+}
+
+pub fn set_vehicle_tyre_fixed(id: i64, tyre: i64) -> bool needs { Host } {
+        vehicle_setting(id, "tyre", [.Int(tyre), .Int(0)])
+}
+
+pub fn is_vehicle_tyre_burst(id: i64, tyre: i64, on_rim: bool) -> Option<bool> needs { Host } {
+        if tyre < 0 || tyre > 7 {
+                return Option.None
+        }
+        let .Some(report) = vehicle_report(id) else { return Option.None }
+        let bits = report.get(if on_rim { "tyresOnRim" } else { "tyresBurst" })
+        if !bits.is_number() {
+                return Option.None
+        }
+        .Some(((bits.as_int() >> tyre) & 1) == 1)
+}
+
+pub fn set_vehicle_door_broken(id: i64, door: i64, delete_door: bool) -> bool needs { Host } {
+        vehicle_setting(id, "doorBroken", [.Int(door), .Bool(delete_door)])
+}
+
+pub fn set_vehicle_doors_locked(id: i64, status: i64) -> bool needs { Host } {
+        vehicle_setting(id, "doorsLocked", [.Int(status)])
+}
+
+pub fn set_vehicle_alarm(id: i64, enabled: bool) -> bool needs { Host } {
+        vehicle_setting(id, "alarm", [.Bool(enabled)])
+}
+
+pub fn set_vehicle_number_plate_text(id: i64, text: str) -> bool needs { Host } {
+        vehicle_setting(id, "plateText", [.Text(text.clone())])
+}
+
+pub fn set_vehicle_mod_items(id: i64, items: [u32]) -> bool needs { Host } {
+        let list = Vec.new<Value>()
+        for item in items {
+                list.push(.Int(item.to_i64()))
+        }
+        vehicle_setting(id, "modItems", [.Array(move list)])
+}
+
+pub fn set_player_dimension(player: i32, dimension: i64) -> bool needs { Host } {
+        if !dimension_valid(dimension) {
+                return set_error("invalid")
+        }
+        sent(ask("players", "setDimension", [.Int(player.to_i64()), .Int(dimension)]).as_bool())
+}
+
+pub fn set_entity_dimension(id: i64, dimension: i64) -> bool needs { Host } {
+        if !dimension_valid(dimension) || (id > 0x40000000 && player_exists((id - 0x40000000).to_i32())) {
+                return set_error("invalid")
+        }
+        sent(ask("entities", "setDimension", [.Int(id), .Int(dimension)]).as_bool())
+}
+
+pub fn get_players_in_dimension(dimension: i64) -> Vec<i32> needs { Host } {
+        let out = Vec.new<i32>()
+        if dimension_valid(dimension) {
+                for id in service("players.inDimension", [.Int(dimension)]).items() {
+                        out.push(id.as_int().to_i32())
+                }
+        }
+        out
+}
+
+pub fn set_dimension_population(dimension: i64, enabled: bool) -> bool needs { Host } {
+        if !dimension_valid(dimension) {
+                return set_error("invalid")
+        }
+        ok(ask("entities", "setDimensionPopulation", [.Int(dimension), .Bool(enabled)]).as_bool(), "invalid")
+}
+
+pub fn is_dimension_population_enabled(dimension: i64) -> Option<bool> needs { Host } {
+        if !dimension_valid(dimension) {
+                return missing<bool>("invalid")
+        }
+        found(ask("entities", "dimensionPopulation", [.Int(dimension)]).as_int() == 1)
+}
+
+pub fn set_player_model(player: i32, model: Value) -> bool needs { Host } {
+        sent(ask("players", "setModel", [.Int(player.to_i64()), model.clone()]).as_bool())
+}
+
+pub fn set_player_control(player: i32, enabled: bool, flags: i64) -> bool needs { Host } {
+        sent(ask("players", "setControl", [.Int(player.to_i64()), .Bool(enabled), .Int(flags)]).as_bool())
+}
+
+pub fn set_player_invincible(player: i32, invincible: bool) -> bool needs { Host } {
+        sent(ask("players", "setInvincible", [.Int(player.to_i64()), .Bool(invincible)]).as_bool())
+}
+
+pub fn set_player_wanted_level(player: i32, level: i64, delayed: bool) -> bool needs { Host } {
+        if level < 0 || level > 5 {
+                return set_error("invalid")
+        }
+        sent(ask("players", "setWantedLevel", [.Int(player.to_i64()), .Int(level), .Bool(delayed)]).as_bool())
+}
+
+pub fn clear_player_wanted_level(player: i32) -> bool needs { Host } {
+        set_player_wanted_level(player, 0, false)
+}
+
+pub fn set_entity_coords(id: i64, p: Vector3, clear_area: bool, keep_vehicle: bool, no_offset: bool) -> bool needs { Host } {
+        if keep_vehicle && no_offset {
+                return set_error("invalid")
+        }
+        let flags: i64 = (if clear_area { 1 } else { 0 }) | (if keep_vehicle { 2 } else { 0 }) | (if no_offset { 4 } else { 0 })
+        vehicle_setting(id, "coords", [.Float(p.x.to_f64()), .Float(p.y.to_f64()), .Float(p.z.to_f64()), .Int(flags)])
+}
+
+pub fn set_entity_rotation(id: i64, r: Vector3) -> bool needs { Host } {
+        vehicle_setting(id, "rotation", [.Float(r.x.to_f64()), .Float(r.y.to_f64()), .Float(r.z.to_f64())])
+}
+
+pub fn set_entity_heading(id: i64, heading: f32) -> bool needs { Host } {
+        vehicle_setting(id, "heading", [.Float(heading.to_f64())])
+}
+
+pub fn set_entity_velocity(id: i64, v: Vector3) -> bool needs { Host } {
+        vehicle_setting(id, "velocity", [.Float(v.x.to_f64()), .Float(v.y.to_f64()), .Float(v.z.to_f64())])
+}
+
+pub fn set_entity_frozen(id: i64, frozen: bool) -> bool needs { Host } {
+        vehicle_setting(id, "frozen", [.Bool(frozen)])
+}
+
+pub fn get_entity_health(id: i64) -> Option<i64> needs { Host } {
+        let state = entity_state(id) ?? .Nil
+        let health = state.get("health")
+        if health.is_number() { found(health.as_int()) } else { missing<i64>("not-found") }
+}
+
+pub fn is_entity_frozen(id: i64) -> Option<bool> needs { Host } {
+        let state = entity_state(id) ?? .Nil
+        if state.get("frozen") is .Bool(b) { found(b) } else { missing<bool>("not-found") }
+}
+
+pub fn get_entity_velocity(id: i64) -> Option<Vector3> needs { Host } {
+        let state = entity_state(id) ?? .Nil
+        if state.get("velocity").as_vector3() is .Some(v) { found(v) } else { missing<Vector3>("not-found") }
+}
+
+pub fn get_entity_speed(id: i64) -> Option<f32> needs { Host } {
+        let .Some(v) = get_entity_velocity(id) else { return Option.None }
+        .Some(v.length())
+}
+
+pub fn get_vehicle_occupants(vehicle: i64) -> Option<Vec<VehicleOccupant>> needs { Host } {
+        let state = entity_state(vehicle) ?? .Nil
+        let seats = state.get("occupants")
+        if !seats.is_array() {
+                return missing<Vec<VehicleOccupant>>("not-found")
+        }
+        let out = Vec.new<VehicleOccupant>()
+        for seat in seats.items() {
+                out.push(VehicleOccupant { seat: seat.at(0).as_int(), ped: seat.at(1).as_int() })
+        }
+        found(move out)
+}
+
+pub fn get_entities(options: EntityQueryOptions) -> Vec<i64> needs { Host } {
+        query(.None, -1.0, types_of(options.types), options.dimension)
+}
+
+pub fn get_entities_in_radius(p: Vector3, radius: f32, options: EntityQueryOptions) -> Vec<i64> needs { Host } {
+        if radius < 0.0 {
+                return Vec.new<i64>()
+        }
+        query(.Some(p), radius.to_f64(), types_of(options.types), options.dimension)
+}
+
+pub fn get_closest_entity(p: Vector3, options: EntityQueryOptions) -> Option<i64> needs { Host } {
+        let radius: f64 = if options.max_radius > 0.0 { options.max_radius.to_f64() } else { -1.0 }
+        let all = query(.Some(p), radius, types_of(options.types), options.dimension)
+        if all.len() > 0 { .Some(all[0]) } else { Option.None }
+}
+
+pub fn get_closest_player(p: Vector3, options: EntityQueryOptions) -> Option<i32> needs { Host } {
+        let radius: f64 = if options.max_radius > 0.0 { options.max_radius.to_f64() } else { -1.0 }
+        let all = query(.Some(p), radius, 16, options.dimension)
+        if all.len() > 0 { .Some(all[0].to_i32()) } else { Option.None }
+}
+
+pub fn get_entity_owner(id: i64) -> Option<i32> needs { Host } {
+        let owner = ask("entities", "owner", [.Int(id)]).as_int()
+        if owner != 0 { .Some(owner.to_i32()) } else { Option.None }
+}
+
+pub fn set_entity_owner(id: i64, player: Option<i32>) -> bool needs { Host } {
+        let value: Value = if player is .Some(p) { .Int(p.to_i64()) } else { .Nil }
+        ownership(id, "owner", value)
+}
+
+pub fn set_entity_owner_policy(id: i64, policy: str) -> bool needs { Host } {
+        ownership(id, "ownerPolicy", .Text(policy.clone()))
+}
+
+pub fn set_entity_life_policy(id: i64, policy: str) -> bool needs { Host } {
+        ownership(id, "lifePolicy", .Text(policy.clone()))
+}
+
+pub fn get_vehicle_ped_is_in(ped: i64) -> Option<i64> needs { Host } {
+        let vehicle = ask("entities", "vehicleOf", [.Int(ped)]).as_int()
+        if vehicle != 0 { .Some(vehicle) } else { Option.None }
+}
+
+pub fn get_ped_in_vehicle_seat(vehicle: i64, seat: i64) -> Option<i64> needs { Host } {
+        let ped = ask("entities", "pedInSeat", [.Int(vehicle), .Int(seat)]).as_int()
+        if ped != 0 { .Some(ped) } else { Option.None }
+}
+
+priv fn meta_get(bag: str, key: str) -> Value needs { Host } {
+        let .Some(value) = ask_service("state.get", [.Text(bag.clone()), .Text(key.clone())]) else {
+                let _ = set_error("not-found")
+                return .Nil
+        }
+        succeed()
+        value
+}
+
+priv fn meta_set(bag: str, key: str, value: Value, seen: str) -> bool needs { Host } {
+        let done = ask_service("state.set", [.Text(bag.clone()), .Text(key.clone()), value.clone(), .Text(seen.clone())]) ?? .Nil
+        ok(done.as_bool(), "permission")
+}
+
+priv fn meta_has(bag: str, key: str) -> bool needs { Host } {
+        let .Some(answer) = ask_service("state.has", [.Text(bag.clone()), .Text(key.clone())]) else { return set_error("not-found") }
+        succeed()
+        answer.as_bool()
+}
+
+priv fn meta_keys(bag: str) -> Vec<str> needs { Host } {
+        let .Some(list) = ask_service("state.keys", [.Text(bag.clone())]) else {
+                let _ = set_error("not-found")
+                return Vec.new<str>()
+        }
+        succeed()
+        list.texts()
+}
+
+pub fn get_player_meta(player: i32, key: str) -> Value needs { Host } {
+        meta_get("player:$player", key)
+}
+
+pub fn get_entity_meta(id: i64, key: str) -> Value needs { Host } {
+        meta_get("entity:$id", key)
+}
+
+pub fn get_global_meta(key: str) -> Value needs { Host } {
+        meta_get("global", key)
+}
+
+pub fn set_player_meta(player: i32, key: str, value: Value, seen: str) -> bool needs { Host } {
+        meta_set("player:$player", key, value, seen)
+}
+
+pub fn set_entity_meta(id: i64, key: str, value: Value, seen: str) -> bool needs { Host } {
+        meta_set("entity:$id", key, value, seen)
+}
+
+pub fn set_global_meta(key: str, value: Value, seen: str) -> bool needs { Host } {
+        meta_set("global", key, value, seen)
+}
+
+pub fn has_player_meta(player: i32, key: str) -> bool needs { Host } {
+        meta_has("player:$player", key)
+}
+
+pub fn has_entity_meta(id: i64, key: str) -> bool needs { Host } {
+        meta_has("entity:$id", key)
+}
+
+pub fn has_global_meta(key: str) -> bool needs { Host } {
+        meta_has("global", key)
+}
+
+pub fn get_player_meta_keys(player: i32) -> Vec<str> needs { Host } {
+        meta_keys("player:$player")
+}
+
+pub fn get_entity_meta_keys(id: i64) -> Vec<str> needs { Host } {
+        meta_keys("entity:$id")
+}
+
+pub fn get_global_meta_keys() -> Vec<str> needs { Host } {
+        meta_keys("global")
+}
+
+pub fn on_meta_change(filter: MetaFilter) -> u64 needs { Host } {
+        listen(0, false, "@state", .Meta { scope: filter.scope.clone(), key: filter.key.clone(), target: filter.target })
+}
+
+priv fn command_key(name: str) -> str {
+        let bytes = std.bytes.of_str(name)
+        let start: u64 = 0
+        while start < bytes.len() && bytes[start] == '/' {
+                start = start + 1
+        }
+        std.text.lower(std.text.from_utf8_lossy(bytes[start..]))
+}
+
+priv fn command_listener(key: str) -> Option<u64> needs { Host } {
+        let h = Host.kept(0)
+        let s = std.hot.box_take<Sdk>(h)
+        defer { std.hot.box_put<Sdk>(h, move s) }
+        for c in s.commands {
+                if c.key == key {
+                        return .Some(c.listener)
+                }
+        }
+        Option.None
+}
+
+priv fn add_command(key: str, listener: u64, id: u64) needs { Host } {
+        let h = Host.kept(0)
+        let s = std.hot.box_take<Sdk>(h)
+        defer { std.hot.box_put<Sdk>(h, move s) }
+        for c in mut s.commands {
+                if c.key == key {
+                        c.ids.push(id)
+                        return
+                }
+        }
+        s.commands.push(Command { key: key.clone(), listener, ids: [id] })
+}
+
+pub fn register_command(name: str, help: str) -> Option<u64> needs { Host } {
+        let key = command_key(name)
+        let listener = if command_listener(key) is .Some(l) {
+                l
+        } else {
+                if !ask("commands", "add", [.Text(key.clone()), .Text(help.clone()), .Bool(true)]).as_bool() {
+                        return missing<u64>("exists")
+                }
+                listen(0, false, heard("command:$key"), .Command { key: key.clone() })
+        }
+        let id = next_id()
+        add_command(key, listener, id)
+        .Some(id)
+}
+
+priv fn drop_command(id: u64) -> Option<(str, u64, bool)> needs { Host } {
+        let h = Host.kept(0)
+        let s = std.hot.box_take<Sdk>(h)
+        defer { std.hot.box_put<Sdk>(h, move s) }
+        let result: Option<(str, u64, bool)> = .None
+        for c in mut s.commands {
+                let before = c.ids.len()
+                c.ids.retain { i => i != id }
+                if c.ids.len() != before {
+                        result = .Some((c.key.clone(), c.listener, c.ids.len() == 0))
+                }
+        }
+        s.commands.retain { c => c.ids.len() > 0 }
+        result
+}
+
+pub fn unregister_command(id: u64) -> bool needs { Host } {
+        let .Some(gone) = drop_command(id) else { return false }
+        if gone.2 {
+                let _ = unlisten(gone.1)
+                let _ = native("commands", "remove", [.Text(gone.0.clone())])
+        }
+        true
+}
+
+pub fn execute_command(source: Option<i32>, line: str) -> str needs { Host } {
+        let from: Value = if source is .Some(p) { .Int(p.to_i64()) } else { .Nil }
+        let result = ask_service("commands.execute", [.Text(line.clone()), from])
+        if result is .Some(v) && v.as_bool() {
+                return "ok"
+        }
+        let reason = if result is .Some(v) { v.as_text() } else { "" }
+        if reason == "unknown" || reason == "denied" || reason == "invalid" { reason } else { "unknown" }
+}
+
+pub fn add_export(name: str) needs { Host } {
+        let h = Host.kept(0)
+        let s = std.hot.box_take<Sdk>(h)
+        defer { std.hot.box_put<Sdk>(h, move s) }
+        s.exports.retain { e => e != name }
+        s.exports.push(name.clone())
+}
+
+priv fn own_resource(resource: str) -> bool needs { Host } {
+        resource == get_resource_name()
+}
+
+const SELF_CALL: str = "a Blood resource can't call its own exports: its state is in use by the handler that calls"
+
+pub fn call_export(resource: str, name: str, args: [Value]) -> Answer needs { Host } {
+        if own_resource(resource) {
+                let _ = set_error("busy")
+                return Answer { ok: false, value: .Nil, code: "busy", message: SELF_CALL }
+        }
+        if invoke(resource, name, args) is .Some(value) {
+                return Answer { ok: true, value, code: "", message: "" }
+        }
+        Answer { ok: false, value: .Nil, code: "error", message: get_last_error() ?? "the export failed" }
+}
+
+pub fn call_export_async(resource: str, name: str, args: [Value]) -> u64 needs { Host } {
+        let id = next_id()
+        if own_resource(resource) {
+                let _ = set_error("busy")
+                ready(answered(id, false, .Nil, "busy", SELF_CALL))
+                return id
+        }
+        let .Some(value) = invoke(resource, name, args) else {
+                ready(answered(id, false, .Nil, "error", get_last_error() ?? "the export failed"))
+                return id
+        }
+        let settle_ref = value.get("@promise")
+        if !value.is_map() || value.size() != 1 || !settle_ref.is_ref() {
+                ready(answered(id, true, value, "", ""))
+                return id
+        }
+        let resolve_ref = make_ref("@resolved:$id")
+        let reject_ref = make_ref("@rejected:$id")
+        let _ = call_ref(settle_ref, [resolve_ref, reject_ref])
+        id
+}
+
+pub fn stop_resource() needs { Host } {
+        Host.stop(0)
+}
+
+pub fn restart_resource() needs { Host } {
+        Host.stop(1)
+}
+
+pub fn run_worker(function: str, input: [u8]) -> u64 needs { Host } {
+        let packed = pack_args([.Text(function.clone()), Value.bytes(input)])
+        let host = Host.worker_start("__engine_worker", packed)
+        if host < 0 {
+                let id = next_id()
+                ready(answered(id, false, .Nil, "denied", host_error()))
+                return id
+        }
+        add_job(false, host)
+}
+
+pub fn spawn_process(command: str) -> u64 needs { Host } {
+        let host = Host.process_start(command)
+        if host < 0 {
+                let id = next_id()
+                ready(.Process { id, result: ProcessResult { started: false, exit_code: -1, output: host_error(), truncated: false, timed_out: false } })
+                return id
+        }
+        add_job(true, host)
+}

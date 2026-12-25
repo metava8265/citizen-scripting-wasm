@@ -518,6 +518,7 @@ struct ProcessResult
 struct SpawnOptions
 {
         std::vector<std::string> env;
+        std::string cwd;
         std::function<bool(std::string & error)> beforeSpawn;
         const std::atomic<bool> * cancel = nullptr;
 };
@@ -530,6 +531,8 @@ int LandlockAbi();
 bool HasCppEntry(std::string_view text);
 bool WasmIsCurrent(const std::string & wasmFile, const std::string & sdk);
 bool CompileCpp(const std::string & source, const std::string & wasmFile, const std::string & root, const std::string & sdk, std::string & log);
+bool BloodIsCurrent(const std::string & wasmFile, const std::string & sdk);
+bool CompileBlood(const std::vector<std::string> & sources, const std::string & wasmFile, const std::string & root, const std::string & sdk, std::string & log);
 wasmtime_module_t * LoadWasmFile(const std::string & path, const std::string & root, const std::string & compiledStem, std::string & error);
 
 class WasmScriptRuntime;
@@ -555,6 +558,7 @@ struct WasmModule
         std::set<Listened> listening;
         std::string stdio;
         uint32_t scratch = 0;
+        int64_t kept[2] = {};
         int64_t limit = 0;
         int depth = 0;
         bool outOfMemory = false;
@@ -613,7 +617,9 @@ public:
         std::string name;
         std::string root;
         std::string sdk;
+        std::string bloodSdk;
         std::string cache;
+        std::string bloodCache;
         int64_t memoryMost = 0;
         int64_t deadline = INT64_MAX;
         int budgetMs = 0;

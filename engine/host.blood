@@ -1,0 +1,147 @@
+namespace engine
+
+pub extern service Host {
+        fn log(level: i32, text: [u8]) -> () = "log";
+        fn listen(channel: i32, raw: i32, name: [u8], on: i32) -> () = "listen";
+        fn send(target: i32, player: i32, name: [u8], payload: [u8], raw: i32) -> i32 = "send";
+        fn send_to(resource: [u8], name: [u8], payload: [u8], raw: i32) -> i32 = "send_to";
+        fn engine_event(name: [u8]) -> i32 = "engine_event";
+        fn cancel() -> i32 = "cancel";
+        fn invoke(resource: [u8], name: [u8], payload: [u8]) -> i32 = "invoke";
+        fn service(name: [u8], payload: [u8]) -> i32 = "service";
+        fn native(space: [u8], name: [u8], payload: [u8]) -> i32 = "native";
+        fn read_file(path: [u8]) -> i32 = "read_file";
+        fn caller() -> i32 = "caller";
+        fn resource() -> i32 = "resource";
+        fn take(mut buffer: [u8]) -> i32 = "take";
+        fn error(mut buffer: [u8]) -> i32 = "error";
+        fn reply(bytes: [u8]) -> () = "reply";
+        fn token(@ptr mut buffer: [u8]) -> () = "token";
+        fn budget() -> i32 = "budget";
+        fn out_of_memory() -> () = "out_of_memory";
+        fn now() -> i64 = "now";
+        fn stop(restart: i32) -> () = "stop";
+        fn worker_start(function: [u8], input: [u8]) -> i32 = "worker_start";
+        fn worker_poll(id: i32) -> i32 = "worker_poll";
+        fn process_start(command: [u8]) -> i32 = "process_start";
+        fn process_poll(id: i32) -> i32 = "process_poll";
+        fn keep(slot: i32, handle: u64) -> () = "keep";
+        fn kept(slot: i32) -> u64 = "kept";
+        fn random(mut buffer: [u8]) -> i32 = "random";
+        fn clock(realtime: i32) -> i64 = "clock";
+        fn blood_alloc(size: u32, align: u32) -> u32 = "blood_alloc";
+        fn blood_free(at: u32, size: u32) -> () = "blood_free";
+}
+
+pub fn run_worker_entry(input: [u8], mut result: [u8], f: (str, [u8]) -> Vec<u8> from { f }) -> i32 {
+        let args = unpack_args(input)
+        let name = args_at(args, 0).as_text()
+        let bytes = args_at(args, 1).as_bytes()
+        let out = f(name, bytes)
+        let size = std.num.min(out.len(), result.len())
+        for i in 0..size {
+                result[i] = out[i]
+        }
+        size.to_i32()
+}
+
+pub fn take_bytes(size: i32) -> Vec<u8> needs { Host } {
+        if size <= 0 {
+                return Vec.new<u8>()
+        }
+        let buffer = std.bytes.Bytes.zeroed(size.to_u64())
+        let _ = Host.take(mut buffer.slice_mut(0, buffer.len()))
+        buffer.into_vec()
+}
+
+pub fn host_error() -> str needs { Host } {
+        let buffer = std.bytes.Bytes.zeroed(1024)
+        let size = Host.error(mut buffer.slice_mut(0, 1024))
+        let n = std.num.clamp(size, 0, 1024).to_u64()
+        std.text.from_utf8_lossy(buffer.view_range(0, n))
+}
+
+priv fn flag(b: bool) -> i32 {
+        if b { 1 } else { 0 }
+}
+
+pub fn set_error(code: str) -> bool needs { Host } {
+        let h = Host.kept(0)
+        let s = std.hot.box_take<Sdk>(h)
+        defer { std.hot.box_put<Sdk>(h, move s) }
+        s.last_error = .Some(code.clone())
+        false
+}
+
+pub fn succeed() needs { Host } {
+        let h = Host.kept(0)
+        let s = std.hot.box_take<Sdk>(h)
+        defer { std.hot.box_put<Sdk>(h, move s) }
+        s.last_error = .None
+}
+
+pub fn ok(b: bool, code: str) -> bool needs { Host } {
+        if b {
+                succeed()
+                true
+        } else {
+                set_error(code)
+        }
+}
+
+pub fn sent(b: bool) -> bool needs { Host } {
+        ok(b, "not-found")
+}
+
+pub fn next_id() -> u64 needs { Host } {
+        let h = Host.kept(0)
+        let s = std.hot.box_take<Sdk>(h)
+        defer { std.hot.box_put<Sdk>(h, move s) }
+        s.last_id = s.last_id + 1
+        s.last_id
+}
+
+pub fn get_last_error() -> Option<str> needs { Host } {
+        let h = Host.kept(0)
+        let s = std.hot.box_take<Sdk>(h)
+        defer { std.hot.box_put<Sdk>(h, move s) }
+        s.last_error.clone()
+}
+
+pub fn ask_service(name: str, args: [Value]) -> Option<Value> needs { Host } {
+        let size = Host.service(name, pack_args(args))
+        if size < 0 {
+                let _ = set_error(host_error())
+                return .None
+        }
+        let answers = unpack_args(take_bytes(size))
+        .Some(args_at(answers, 0))
+}
+
+pub fn service(name: str, args: [Value]) -> Value needs { Host } {
+        ask_service(name, args) ?? .Nil
+}
+
+pub fn native(space: str, name: str, args: [Value]) -> Option<Vec<Value>> needs { Host } {
+        let size = Host.native(space, name, pack_args(args))
+        if size < 0 {
+                Host.log(2, host_error())
+                return .None
+        }
+        .Some(unpack_args(take_bytes(size)))
+}
+
+pub fn ask(space: str, name: str, args: [Value]) -> Value needs { Host } {
+        let answers = native(space, name, args) ?? Vec.new<Value>()
+        args_at(answers, 0)
+}
+
+pub fn invoke(resource: str, name: str, args: [Value]) -> Option<Value> needs { Host } {
+        let size = Host.invoke(resource, name, pack_args(args))
+        if size < 0 {
+                let _ = set_error(host_error())
+                return .None
+        }
+        let all = unpack(take_bytes(size)) ?? .Nil
+        .Some(all.at(0))
+}

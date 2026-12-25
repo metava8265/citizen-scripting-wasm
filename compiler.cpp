@@ -45,7 +45,7 @@ namespace
                 }
                 else if (result.timedOut)
                 {
-                        reason = "it ran past the 60 s a resource's C++ gets to compile";
+                        reason = "it ran past the 60 s a resource's code gets to compile";
                 }
                 else if (result.exitCode != 0)
                 {
@@ -190,6 +190,7 @@ namespace
                 std::vector<std::string> read;
                 std::vector<std::string> write;
                 std::vector<std::string> env;
+                std::string cwd;
         };
 
         bool EnterSandbox(const Sandbox & sandbox, std::string & error)
@@ -197,7 +198,7 @@ namespace
                 int abi = LandlockAbi();
                 if (abi < 1)
                 {
-                        error = "the kernel has no Landlock (Linux 5.13 or later), so C++ files can't be compiled in their sandbox";
+                        error = "the kernel has no Landlock (Linux 5.13 or later), so C++ and Blood files can't be compiled in their sandbox";
                         return false;
                 }
                 uint64_t fileAccess = LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_READ_FILE;
@@ -277,6 +278,7 @@ namespace
                 SpawnOptions options;
                 options.env = sandbox.env;
                 options.env.push_back("PATH=/usr/bin:/bin");
+                options.cwd = sandbox.cwd;
                 options.beforeSpawn = [&sandbox](std::string & error)
                 {
                         return EnterSandbox(sandbox, error);
@@ -357,6 +359,79 @@ namespace
                 return Fnv(key + '\0' + toolchain.version);
         }
 
+        std::string FindBlood()
+        {
+                static std::string found;
+                static std::chrono::steady_clock::time_point retry{};
+                auto now = std::chrono::steady_clock::now();
+                if (!found.empty() || now < retry)
+                {
+                        return found;
+                }
+                retry = now + std::chrono::seconds(30);
+                const char * own = getenv("BLOOD_PATH");
+                const char * home = getenv("HOME");
+                for (const std::string & candidate : { std::string(own && *own ? own : ""), home && *home ? std::string(home) + "/blood" : std::string(), std::string("/opt/blood") })
+                {
+                        std::string root = candidate.empty() ? std::string() : RealPath(candidate);
+                        if (!root.empty() && access((root + "/blood").c_str(), X_OK) == 0 && std::filesystem::is_directory(root + "/std-store"))
+                        {
+                                found = root;
+                                break;
+                        }
+                }
+                return found;
+        }
+
+        std::vector<std::string> BloodBuild(const std::string & blood, const std::string & wasmFile)
+        {
+                return { blood + "/blood", "build", "glue", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o", wasmFile };
+        }
+
+        std::string BloodStamp(const std::string & sdk)
+        {
+                std::string blood = FindBlood();
+                Toolchain toolchain = FindToolchain();
+                std::string key;
+                std::error_code error;
+                for (const auto & entry : std::filesystem::directory_iterator(sdk, error))
+                {
+                        key += entry.path().filename().string() + '\0' + std::to_string(ModifiedNs(entry.path().string())) + '\0';
+                }
+                for (const std::string & part : BloodBuild(blood, ""))
+                {
+                        key += '\0' + part;
+                }
+                return Fnv(key + '\0' + std::to_string(ModifiedNs(blood + "/blood")) + '\0' + toolchain.version);
+        }
+
+        bool Current(const std::string & wasmFile, const std::string & expected)
+        {
+                std::string stamp, rule;
+                std::vector<std::string> deps;
+                if (!ReadText(wasmFile + ".stamp", stamp) || stamp != expected || !ReadText(wasmFile + ".d", rule) || !DependencyRule(rule, deps))
+                {
+                        return false;
+                }
+                int64_t built = ModifiedNs(wasmFile);
+                return built >= 0 && std::all_of(deps.begin(), deps.end(), [&](const std::string & dep)
+                {
+                        int64_t modified = ModifiedNs(dep);
+                        return modified >= 0 && modified <= built;
+                });
+        }
+
+        std::string Temporary(std::string & log)
+        {
+                char pattern[] = "/tmp/citizen-scripting-wasm-XXXXXX";
+                if (!mkdtemp(pattern))
+                {
+                        log += std::string("A temporary folder couldn't be made: ") + strerror(errno) + "\n";
+                        return {};
+                }
+                return pattern;
+        }
+
         bool Overlay(const std::string & path, std::initializer_list<std::string> folders)
         {
                 std::string yaml = "{ 'version': 0, 'fallthrough': false, 'roots': [";
@@ -409,7 +484,7 @@ namespace
                 }
                 std::string temporary = pch + ".tmp-" + std::to_string(getpid());
                 std::vector<std::string> args = Cpp(toolchain);
-                args.insert(args.end(), { "-Wno-unused-command-line-argument", "-ffile-prefix-map=" + sdk + "/=game/", "-ffile-prefix-map=" + RealPath(sdk) + "/=game/", "-x", "c++-header", "-I" + sdk, sdk + "/core.h", "-o", temporary });
+                args.insert(args.end(), { "-Wno-unused-command-line-argument", "-ffile-prefix-map=" + sdk + "/=game/cpp/", "-ffile-prefix-map=" + RealPath(sdk) + "/=game/cpp/", "-x", "c++-header", "-I" + sdk, sdk + "/core.h", "-o", temporary });
                 ProcessResult result = RunSandboxed(args, ToolchainSandbox(toolchain, { sdk }, { cache }, cache), Left(deadline));
                 std::string reason;
                 if (ProcessFailed(result, reason) || rename(temporary.c_str(), pch.c_str()) != 0)
@@ -465,32 +540,31 @@ bool CompileCpp(const std::string & source, const std::string & wasmFile, const 
                 return false;
         }
         std::string folder = std::filesystem::path(wasmFile).parent_path().string();
-        std::string cache = std::filesystem::path(sdk).parent_path().string() + "/cache";
+        std::string cache = std::filesystem::path(sdk).parent_path().parent_path().string() + "/cache/webassembly";
         std::error_code error;
         std::filesystem::create_directories(folder, error);
         std::string sdkReal = RealPath(sdk);
-        std::string overlay = wasmFile + ".vfs.yaml";
+        std::string temporary = Temporary(log);
+        if (temporary.empty())
+        {
+                return false;
+        }
+        std::string overlay = temporary + "/vfs.yaml";
+        std::string built = temporary + "/module.wasm";
         if (!Overlay(overlay, { root, sdk, sdkReal, cache, toolchain.root }))
         {
+                std::filesystem::remove_all(temporary, error);
                 log += "The compiler's file overlay couldn't be written\n";
                 return false;
         }
-        char pattern[] = "/tmp/citizen-scripting-wasm-XXXXXX";
-        char * temporary = mkdtemp(pattern);
-        if (!temporary)
-        {
-                unlink(overlay.c_str());
-                log += std::string("A temporary folder couldn't be made: ") + strerror(errno) + "\n";
-                return false;
-        }
-        Sandbox sandbox = ToolchainSandbox(toolchain, { root, sdk }, { folder }, temporary);
+        Sandbox sandbox = ToolchainSandbox(toolchain, { root, sdk }, {}, temporary);
         std::vector<std::string> sources{ source }, all;
         std::unordered_set<std::string> seenSources{ source }, seenDeps;
         bool ok = true;
         for (size_t i = 0; i < sources.size() && ok; i++)
         {
                 std::vector<std::string> deps;
-                ok = ScanDependencies(sources[i], wasmFile + ".d.tmp", sdk, overlay, toolchain, sandbox, deadline, deps, log);
+                ok = ScanDependencies(sources[i], temporary + "/deps.d", sdk, overlay, toolchain, sandbox, deadline, deps, log);
                 for (const std::string & dep : deps)
                 {
                         std::string real = RealPath(dep);
@@ -522,7 +596,7 @@ bool CompileCpp(const std::string & source, const std::string & wasmFile, const 
         {
                 std::string pch = Pch(sdk, cache, toolchain, deadline, log);
                 std::vector<std::string> args = Cpp(toolchain);
-                args.insert(args.end(), { "-ivfsoverlay", overlay, "-I" + sdk, "-ffile-prefix-map=" + root + "/=", "-ffile-prefix-map=" + RealPath(root) + "/=", "-ffile-prefix-map=" + sdk + "/=game/", "-ffile-prefix-map=" + sdkReal + "/=game/" });
+                args.insert(args.end(), { "-ivfsoverlay", overlay, "-I" + sdk, "-ffile-prefix-map=" + root + "/=", "-ffile-prefix-map=" + RealPath(root) + "/=", "-ffile-prefix-map=" + sdk + "/=game/cpp/", "-ffile-prefix-map=" + sdkReal + "/=game/cpp/" });
                 if (pch.empty())
                 {
                         args.insert(args.end(), { "-include", sdk + "/core.h" });
@@ -542,7 +616,7 @@ bool CompileCpp(const std::string & source, const std::string & wasmFile, const 
                                 running.emplace_back([&, i]
                                 {
                                         std::vector<std::string> one = args;
-                                        one.insert(one.end(), { "-c", sources[i], "-o", std::string(temporary) + "/" + std::to_string(i) + ".o" });
+                                        one.insert(one.end(), { "-c", sources[i], "-o", temporary + "/" + std::to_string(i) + ".o" });
                                         results[i] = RunSandboxed(one, sandbox, Left(deadline));
                                 });
                         }
@@ -564,11 +638,11 @@ bool CompileCpp(const std::string & source, const std::string & wasmFile, const 
                         {
                                 log += results[i].output + "\n";
                         }
-                        link.push_back(std::string(temporary) + "/" + std::to_string(i) + ".o");
+                        link.push_back(temporary + "/" + std::to_string(i) + ".o");
                 }
                 std::vector<std::string> flags = LinkFlags();
                 link.insert(link.end(), flags.begin(), flags.end());
-                link.insert(link.end(), { "-o", wasmFile });
+                link.insert(link.end(), { "-o", built });
                 ProcessResult linked = ok ? RunSandboxed(link, sandbox, Left(deadline)) : ProcessResult{};
                 std::string reason;
                 if (ok && ProcessFailed(linked, reason))
@@ -583,15 +657,14 @@ bool CompileCpp(const std::string & source, const std::string & wasmFile, const 
         }
         if (ok)
         {
-                std::string rule = EscapeDependency(wasmFile) + ":";
+                std::string module, rule = EscapeDependency(wasmFile) + ":";
                 for (const std::string & dep : all)
                 {
                         rule += " " + EscapeDependency(dep);
                 }
-                ok = WriteText(wasmFile + ".d", rule + "\n") && WriteText(wasmFile + ".stamp", Stamp(sdk));
+                ok = ReadText(built, module) && WriteText(wasmFile, module) && WriteText(wasmFile + ".d", rule + "\n") && WriteText(wasmFile + ".stamp", Stamp(sdk));
         }
         std::filesystem::remove_all(temporary, error);
-        unlink(overlay.c_str());
         return ok;
 }
 
@@ -636,6 +709,10 @@ ProcessResult SpawnProgram(const std::vector<std::string> & args, size_t outputM
         posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
         posix_spawn_file_actions_adddup2(&actions, pipes[1], STDOUT_FILENO);
         posix_spawn_file_actions_adddup2(&actions, pipes[1], STDERR_FILENO);
+        if (!options.cwd.empty())
+        {
+                posix_spawn_file_actions_addchdir_np(&actions, options.cwd.c_str());
+        }
         posix_spawnattr_t attributes;
         posix_spawnattr_init(&attributes);
         posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP);
@@ -755,18 +832,171 @@ bool HasCppEntry(std::string_view text)
 
 bool WasmIsCurrent(const std::string & wasmFile, const std::string & sdk)
 {
-        std::string stamp, rule;
-        std::vector<std::string> deps;
-        if (!ReadText(wasmFile + ".stamp", stamp) || stamp != Stamp(sdk) || !ReadText(wasmFile + ".d", rule) || !DependencyRule(rule, deps))
+        return Current(wasmFile, Stamp(sdk));
+}
+
+bool BloodIsCurrent(const std::string & wasmFile, const std::string & sdk)
+{
+        return Current(wasmFile, BloodStamp(sdk));
+}
+
+bool CompileBlood(const std::vector<std::string> & sources, const std::string & wasmFile, const std::string & root, const std::string & sdk, std::string & log)
+{
+        for (const char * suffix : { "", ".d", ".stamp" })
+        {
+                unlink((wasmFile + suffix).c_str());
+        }
+        std::string blood = FindBlood();
+        if (blood.empty())
+        {
+                log += "Blood wasn't found (BLOOD_PATH, ~/blood or /opt/blood): .blood files need it to compile\n";
+                return false;
+        }
+        Toolchain toolchain = FindToolchain();
+        if (toolchain.root.empty())
+        {
+                log += "wasi-sdk wasn't found (WASI_SDK_PATH, ~/wasi-sdk or /opt/wasi-sdk): .blood files link with its wasm-ld\n";
+                return false;
+        }
+        std::string folder = std::filesystem::path(wasmFile).parent_path().string();
+        const char * home = getenv("HOME");
+        const char * cacheHome = getenv("XDG_CACHE_HOME");
+        const char * stateHome = getenv("XDG_STATE_HOME");
+        std::string own = home && *home ? home : "";
+        std::string bloodCache = (cacheHome && *cacheHome ? std::string(cacheHome) : own + "/.cache") + "/blood";
+        std::string bloodState = (stateHome && *stateHome ? std::string(stateHome) : own + "/.local/state") + "/blood";
+        std::string rootReal = RealPath(root);
+        std::string temporary = Temporary(log);
+        if (temporary.empty())
         {
                 return false;
         }
-        int64_t built = ModifiedNs(wasmFile);
-        return built >= 0 && std::all_of(deps.begin(), deps.end(), [&](const std::string & dep)
+        std::string work = temporary + "/work";
+        std::error_code error;
+        for (const char * part : { "/engine", "/server", "/glue", "/tmp" })
         {
-                int64_t modified = ModifiedNs(dep);
-                return modified >= 0 && modified <= built;
-        });
+                std::filesystem::create_directories(work + part, error);
+        }
+        std::filesystem::create_directories(bloodCache, error);
+        std::filesystem::create_directories(bloodState, error);
+        std::filesystem::create_directories(folder, error);
+        bool ok = true;
+        for (const auto & entry : std::filesystem::directory_iterator(sdk, error))
+        {
+                std::string name = entry.path().filename().string();
+                std::string text;
+                if (entry.is_regular_file(error) && name.ends_with(".blood") && !(ReadText(entry.path().string(), text) && WriteText(work + "/engine/" + name, text)))
+                {
+                        log += "The Blood SDK's " + name + " couldn't be copied\n";
+                        ok = false;
+                }
+        }
+        bool worker = false;
+        for (const std::string & source : sources)
+        {
+                std::string real = RealPath(source);
+                std::string text;
+                if (!Inside(real, rootReal) || !ReadText(real, text))
+                {
+                        log += source + " couldn't be read from the resource's folder\n";
+                        ok = false;
+                        continue;
+                }
+                worker = worker || text.find("pub fn worker(") != std::string::npos;
+                std::filesystem::path copy = std::filesystem::path(work + "/server") / std::filesystem::path(real.substr(rootReal.size() + 1));
+                std::filesystem::create_directories(copy.parent_path(), error);
+                ok = WriteText(copy.string(), text) && ok;
+        }
+        std::string glue = R"(namespace glue
+
+@export("__engine_alloc") pub fn engine_alloc(size: u32) -> u32 needs { engine.Host } {
+        engine.Host.blood_alloc(size, 16)
+}
+
+@export("__engine_free") pub fn engine_free(at: u32, size: u32) needs { engine.Host } {
+        engine.Host.blood_free(at, size)
+}
+
+@export("__engine_start") pub fn engine_start() needs { engine.Host } {
+        engine.run_start<server.State>() { => server.start() }
+}
+
+@export("__engine_tick") pub fn engine_tick(now: i64) needs { engine.Host } {
+        engine.run_tick<server.State>(now) { mut s, e => server.event(mut s, e) }
+}
+
+@export("__engine_event") pub fn engine_event(channel: i32, name: [u8], payload: [u8], source: i32, raw: i32) needs { engine.Host } {
+        engine.run_event<server.State>(channel, name, payload, source, raw) { mut s, e => server.event(mut s, e) }
+}
+
+@export("__engine_call") pub fn engine_call(name: [u8], payload: [u8], caller: [u8]) -> i32 needs { engine.Host } {
+        engine.run_call<server.State>(name, payload, caller) { mut s, e => server.event(mut s, e) }
+}
+
+@export("__engine_handlers") pub fn engine_handlers() -> i32 needs { engine.Host } {
+        engine.run_handlers()
+}
+)";
+        if (worker)
+        {
+                glue += R"(
+@export("__engine_worker") pub fn engine_worker(input: [u8], mut result: [u8]) -> i32 {
+        engine.run_worker_entry(input, mut result) { name, bytes => server.worker(name, bytes) }
+}
+)";
+        }
+        ok = ok && WriteText(work + "/workspace.blood", R"(Workspace { members: ["engine", "server", "glue"] }
+)");
+        ok = ok && WriteText(work + "/server/package.blood", R"(Package {
+        name: "server"
+        deps: [Dep { name: "engine", allow_ffi: true }]
+}
+)");
+        ok = ok && WriteText(work + "/glue/package.blood", R"(Package {
+        name: "glue"
+        deps: [Dep { name: "engine", allow_ffi: true }, Dep { name: "server" }]
+        ffi: Ffi {
+                symbols: ["__engine_*"]
+                common: Link { ld_flags: ["--allow-undefined"] }
+        }
+}
+)") && WriteText(work + "/glue/glue.blood", glue);
+        if (!ok)
+        {
+                std::filesystem::remove_all(temporary, error);
+                return false;
+        }
+        std::string built = temporary + "/module.wasm";
+        Sandbox sandbox{ { blood, toolchain.root, "/proc/cpuinfo" }, { temporary, bloodCache, bloodState }, { "TMPDIR=" + work + "/tmp", "BLOOD_WASM_LD=" + toolchain.root + "/bin/wasm-ld", "BLOOD_OFFLINE=1", "BLOOD_TOOLCHAIN_AUTO=0", "NO_COLOR=1" }, work };
+        ProcessResult result = RunSandboxed(BloodBuild(blood, built), sandbox, 60000);
+        std::string module;
+        bool made = ReadText(built, module);
+        std::filesystem::remove_all(temporary, error);
+        std::string reason;
+        std::string output;
+        size_t at = 0;
+        while (at < result.output.size())
+        {
+                size_t end = result.output.find('\n', at);
+                std::string line = result.output.substr(at, end == std::string::npos ? std::string::npos : end - at);
+                at = end == std::string::npos ? result.output.size() : end + 1;
+                if (!line.starts_with("ok: built "))
+                {
+                        output += line + "\n";
+                }
+        }
+        if (ProcessFailed(result, reason) || !made)
+        {
+                log += sources.front() + " doesn't compile (" + (reason.empty() ? "no module was written" : reason) + "):\n" + output;
+                return false;
+        }
+        log += output;
+        std::string rule = EscapeDependency(wasmFile) + ":";
+        for (const std::string & source : sources)
+        {
+                rule += " " + EscapeDependency(RealPath(source));
+        }
+        return WriteText(wasmFile, module) && WriteText(wasmFile + ".d", rule + "\n") && WriteText(wasmFile + ".stamp", BloodStamp(sdk));
 }
 
 wasmtime_module_t * LoadWasmFile(const std::string & path, const std::string & root, const std::string & compiledStem, std::string & error)
@@ -847,7 +1077,8 @@ wasmtime_module_t * LoadWasmFile(const std::string & path, const std::string & r
         for (const auto & entry : std::filesystem::directory_iterator(folder, ignored))
         {
                 std::string name = entry.path().filename().string();
-                if (name.starts_with(prefix) && name.ends_with(".cwasm") && entry.path() != compiled)
+                bool hex = name.size() == prefix.size() + 22 && std::all_of(name.begin() + (ptrdiff_t)prefix.size(), name.end() - 6, [](char c) { return std::isxdigit((unsigned char)c); });
+                if (name.starts_with(prefix) && name.ends_with(".cwasm") && hex && entry.path() != compiled)
                 {
                         std::filesystem::remove(entry.path(), ignored);
                 }

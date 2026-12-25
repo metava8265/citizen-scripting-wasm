@@ -1,5 +1,11 @@
 local component = dofile("component.lua")
 
+newoption {
+        trigger = "install",
+        value = "PATH",
+        description = "Install libwasm.so and game/ into PATH after each build, e.g. build/server/etc/webassembly",
+}
+
 workspace "citizen-scripting-wasm"
         configurations { "Debug", "Release" }
         architecture "x86_64"
@@ -29,5 +35,17 @@ project "citizen-scripting-wasm"
         filter {}
         postbuildcommands {
                 '{RMDIR} "%{cfg.buildtarget.directory}/game"',
-                '{COPYDIR} "%{wks.location}/../engine" "%{cfg.buildtarget.directory}/game"',
+                '{MKDIR} "%{cfg.buildtarget.directory}/game/cpp"',
+                '{MKDIR} "%{cfg.buildtarget.directory}/game/blood"',
+                'cp "%{wks.location}"/../engine/*.h "%{cfg.buildtarget.directory}/game/cpp/"',
+                'cp "%{wks.location}"/../engine/*.blood "%{cfg.buildtarget.directory}/game/blood/"',
         }
+        local install = _OPTIONS["install"]
+        if install then
+                install = path.getabsolute((install:gsub("^~", os.getenv("HOME") or "~")))
+                postbuildcommands {
+                        ('mkdir -p "%s"'):format(install),
+                        ('cp "%%{cfg.buildtarget.abspath}" "%s/libwasm.so.new" && mv -f "%s/libwasm.so.new" "%s/libwasm.so"'):format(install, install, install),
+                        ('rm -rf "%s/game.new" && cp -r "%%{cfg.buildtarget.directory}/game" "%s/game.new" && rm -rf "%s/game" && mv "%s/game.new" "%s/game"'):format(install, install, install, install, install),
+                }
+        end
