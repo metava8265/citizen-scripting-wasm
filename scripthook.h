@@ -30,6 +30,7 @@ extern "C" {
         __attribute__((import_module("engine"), import_name("export_result"))) int32_t __engine_export_result(char *out, uint32_t room);
         __attribute__((import_module("engine"), import_name("keys"))) int32_t __engine_keys(uint8_t *out, uint32_t room);
         __attribute__((import_module("engine"), import_name("resource_name"))) int32_t __engine_resource_name(char *out, uint32_t room);
+        __attribute__((import_module("engine"), import_name("global"))) int32_t __engine_global(uint32_t hash, uint32_t offset, uint32_t width, void *data, int32_t write);
 }
 
 using Any = uint64_t;
@@ -890,13 +891,13 @@ namespace engine {
                 }
 
                 struct Call {
-                        uint64_t args[32] = {};
+                        uint64_t args[32];
                         uint32_t count = 0;
                         uint32_t outs = 0;
-                        void *outTo[32] = {};
-                        uint8_t outKind[32] = {};
+                        void *outTo[32];
+                        uint8_t outKind[32];
                         uint32_t outCount = 0;
-                        alignas(16) uint64_t results[4 + 2 * 32] = {};
+                        alignas(16) uint64_t results[4 + 2 * 32];
 
                         void put(int value)
                         {
@@ -1152,6 +1153,24 @@ namespace engine {
                 hash ^= hash >> 11;
                 hash += hash << 15;
                 return hash;
+        }
+
+        template<typename T>
+        std::optional<T> getGlobal(std::string_view script, uint32_t offset)
+        {
+                static_assert(std::is_trivially_copyable_v<T> && sizeof(T) <= 16, "a global is up to 16 bytes of plain data");
+                T value;
+                if (!__engine_global(joaat(script), offset, sizeof(T), &value, 0)) {
+                        return std::nullopt;
+                }
+                return value;
+        }
+
+        template<typename T>
+        bool setGlobal(std::string_view script, uint32_t offset, const T &value)
+        {
+                static_assert(std::is_trivially_copyable_v<T> && sizeof(T) <= 16, "a global is up to 16 bytes of plain data");
+                return __engine_global(joaat(script), offset, sizeof(T), (void *)&value, 1) != 0;
         }
 
         inline bool isKeyDown(int vk)

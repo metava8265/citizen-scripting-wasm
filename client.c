@@ -370,11 +370,10 @@ static void client_tick(void *context)
         if (*(const s32 *)((const u8 *)context + 0x10) < 0 || !TryAcquireSRWLockExclusive(&client_tick_lock)) {
                 return;
         }
-        u64 got[4];
-        s64 frame = natives_quick(0x030EFF3E882056A7ull, got) ? (s64)(s32)got[0] : -1;
-        s64 thread = natives_quick(0x9410969FAAADA3CBull, got) ? (s64)(s32)got[0] : -1;
+        s64 frame = -1;
+        s64 thread = -1;
         bool run = false;
-        if (frame >= 0 && thread >= 0) {
+        if (natives_frame(&frame, &thread)) {
                 size_t at = 0;
                 while (at < client_seen_count && client_seen[at].thread != thread) {
                         at++;

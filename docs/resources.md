@@ -72,6 +72,8 @@ The `Resource` block runs once when the resource starts.
 | `engine::error(...)` | Write an error |
 | `engine::notify(text)` | Show a banner |
 | `engine::joaat(text)` | The hash of a name, such as a model |
+| `engine::getGlobal<T>(script, offset)` | Read a script global, empty if it cannot be read |
+| `engine::setGlobal(script, offset, value)` | Write a script global |
 | `engine::nowMs()` | A clock in milliseconds |
 | `engine::setTimeout(ms, fn)` | Run `fn` once after `ms` |
 | `engine::setInterval(ms, fn)` | Run `fn` every `ms` |
@@ -154,6 +156,10 @@ Answer an `.Export` event with `engine.answer(value)`.
 | `engine.error(text)` | Write an error |
 | `engine.notify(text)` | Show a banner |
 | `engine.joaat(text)` | The hash of a name, such as a model |
+| `engine.get_global_int(script, offset)` | Read a script global int |
+| `engine.get_global_float(script, offset)` | Read a script global float |
+| `engine.set_global_int(script, offset, value)` | Write a script global int |
+| `engine.set_global_float(script, offset, value)` | Write a script global float |
 | `engine.now_ms()` | A clock in milliseconds |
 | `engine.set_timeout(ms)` | A `.Timer` event once after `ms` |
 | `engine.set_interval(ms)` | A `.Timer` event every `ms` |
@@ -200,6 +206,12 @@ See [hooktest](../ext/examples/resources/hooktest/main.c) for natives from C.
 Keys use Windows virtual-key codes, such as `0x74` for F5.
 
 Keys read as up while the F7 console has focus, or the game window is not in front.
+
+### Script globals
+
+Each game script has its own globals, at byte offsets in its data, such as `"shared"` at `0x1A0`.
+
+A read or write is refused when the script is not loaded, or the offset is past its data.
 
 ### Events and exports
 

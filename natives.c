@@ -33,6 +33,8 @@ static uintptr_t natives_handlers[0x4000];
 static bool natives_off[0x4000];
 static size_t natives_count;
 static uintptr_t natives_base;
+static bool natives_globals_known;
+static bool natives_frame_known;
 static u32 natives_tls_index = UINT32_MAX;
 
 static bool natives_matches(uintptr_t at, const short *pattern, size_t count)
@@ -90,6 +92,19 @@ bool natives_install(uintptr_t base)
                 natives_count++;
         }
         natives_base = base;
+        static const u8 global_init[] = { 0x8B, 0x96, 0x28, 0x01, 0x00, 0x00, 0x48, 0x85, 0xD2, 0x74, 0x23, 0x8B, 0x8E, 0x2C, 0x01, 0x00, 0x00, 0xE8, 0xA1, 0x2B, 0xF9, 0x00, 0x48, 0x89, 0x86, 0x58, 0x01, 0x00, 0x00 };
+        static const u8 global_address[] = { 0x48, 0x8B, 0x44, 0x24, 0x50, 0x0F, 0xB6, 0x4C, 0x24, 0x30, 0x48, 0x8B, 0x80, 0x48, 0x01, 0x00, 0x00, 0x48, 0x8D, 0x0C, 0x49, 0x48, 0x8B, 0x04, 0xC8, 0x8B, 0x4C, 0x24, 0x31, 0x48, 0x03, 0x88, 0x58, 0x01, 0x00, 0x00 };
+        static const u8 program_lookup[] = { 0x89, 0xCA, 0x48, 0x8B, 0x0D, 0x27, 0x26, 0x93, 0x01, 0x4C, 0x8D, 0x05, 0x20, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x01, 0x48, 0x8B, 0x40, 0x18, 0x4C, 0x39, 0xC0, 0x75, 0x05, 0xE9, 0x0F, 0x00, 0x00, 0x00, 0x48, 0xFF, 0xE0 };
+        static const u8 frame_count[] = { 0x8B, 0x05, 0x4E, 0xD0, 0xD0, 0x06, 0xC3 };
+        static const u8 thread_id[] = { 0x48, 0x8B, 0x42, 0x08, 0x8B, 0x80, 0x48, 0x03, 0x00, 0x00 };
+        natives_frame_known = memcmp((const void *)(base + 0x3EB1EF0), frame_count, sizeof frame_count) == 0 && memcmp((const void *)(base + 0x4F61F1D), thread_id, sizeof thread_id) == 0;
+        if (!natives_frame_known) {
+                client_log(LOG_WARN, "The game frame counter and script thread id aren't where build 930.048.020 has them, so resources never tick");
+        }
+        natives_globals_known = memcmp((const void *)(base + 0x3E09589), global_init, sizeof global_init) == 0 && memcmp((const void *)(base + 0x3DE8694), global_address, sizeof global_address) == 0 && memcmp((const void *)(base + 0x52FFC50), program_lookup, sizeof program_lookup) == 0;
+        if (!natives_globals_known) {
+                client_log(LOG_WARN, "The game script program code isn't where build 930.048.020 has it, so script globals can't be read or written");
+        }
         return natives_count > 0;
 }
 
@@ -116,20 +131,20 @@ size_t natives_found(void)
         return natives_count;
 }
 
-bool natives_quick(u64 hash, u64 results[4])
+u8 *natives_global(u32 hash, u32 offset, u32 width)
 {
-        size_t slot = natives_slot(hash);
-        if (natives_hashes[slot] != hash || natives_off[slot]) {
-                return false;
+        if (!natives_globals_known || width == 0 || width > 16) {
+                return NULL;
         }
-        _Alignas(16) u64 returned[4] = { 0, 0, 0, 0 };
-        NativeContext context = { .args = returned, .results = returned, .count = 0, .kind = 3 };
-        if (!natives_guarded(natives_handlers[slot], &context)) {
-                natives_off[slot] = true;
-                return false;
+        u8 *program = NULL;
+        __try {
+                program = ((u8 *(*)(u32))(natives_base + 0x52FFC50))(hash);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+                program = NULL;
         }
-        memcpy(results, returned, sizeof returned);
-        return true;
+        u8 *data = program ? *(u8 **)(program + 0x158) : NULL;
+        u32 size = program ? *(const u32 *)(program + 0x128) : 0;
+        return data && (u64)offset + width <= size ? data + offset : NULL;
 }
 
 static bool natives_thread_gone(const u8 *thread)
@@ -143,6 +158,23 @@ static bool natives_thread_hosts(const u8 *thread)
         return !natives_thread_gone(thread) && *(void *const *)(thread + 0x378) && ((NativeThreadActive)table[11])(thread);
 }
 
+static uintptr_t natives_block(void)
+{
+        uintptr_t array = __readgsqword(0x58);
+        return array ? *(const uintptr_t *)(array + (uintptr_t)natives_tls_index * 8) : 0;
+}
+
+bool natives_frame(s64 *frame, s64 *thread)
+{
+        uintptr_t block = natives_frame_known ? natives_block() : 0;
+        NativeHolder *holder = block ? *(NativeHolder *const *)(block + 0x1478) : NULL;
+        if (!holder || !holder->thread) {
+                return false;
+        }
+        *frame = (s64)*(const u32 *)(natives_base + 0xABBEF44);
+        *thread = (s64)*(const u32 *)(holder->thread + 0x348);
+        return true;
+}
 static u32 natives_lock_depth(uintptr_t block, uintptr_t lock)
 {
         u32 me = *(const u32 *)(block + 0x1454);
@@ -156,8 +188,7 @@ bool natives_call(u64 hash, u64 *args, u32 count, u64 results[4])
         if (natives_hashes[slot] != hash || natives_off[slot]) {
                 return false;
         }
-        uintptr_t array = __readgsqword(0x58);
-        uintptr_t block = array ? *(const uintptr_t *)(array + (uintptr_t)natives_tls_index * 8) : 0;
+        uintptr_t block = natives_block();
         NativeHolder *holder = block ? *(NativeHolder *const *)(block + 0x1478) : NULL;
         u8 *before = NULL;
         if (holder && !(holder->thread && natives_thread_hosts(holder->thread))) {

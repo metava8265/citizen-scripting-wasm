@@ -6,7 +6,7 @@
 
 typedef struct ModuleImport {
         const char *name;
-        wasmtime_func_callback_t callback;
+        wasmtime_func_unchecked_callback_t callback;
         size_t params;
         wasm_valkind_t param[6];
         size_t results;
@@ -59,28 +59,24 @@ static const char *module_text_at(Resource *resource, wasmtime_caller_t *caller,
         return memory && (u64)at + length <= size ? (const char *)memory + at : NULL;
 }
 
-static wasm_trap_t *module_log(void *env, wasmtime_caller_t *caller, const wasmtime_val_t *args, size_t count, wasmtime_val_t *results, size_t result_count)
+static wasm_trap_t *module_log(void *env, wasmtime_caller_t *caller, wasmtime_val_raw_t *args, size_t count)
 {
         (void)count;
-        (void)results;
-        (void)result_count;
         Resource *resource = env;
-        u32 length = (u32)args[2].of.i32;
-        const char *text = module_text_at(resource, caller, (u32)args[1].of.i32, length);
+        u32 length = (u32)args[2].i32;
+        const char *text = module_text_at(resource, caller, (u32)args[1].i32, length);
         if (!text) {
                 return module_trap("log was given text outside the module's memory");
         }
-        client_log(args[0].of.i32 >= 2 ? LOG_ERROR : args[0].of.i32 == 1 ? LOG_WARN : LOG_INFO, "%s: %.*s", resource->folder, (int)length, text);
+        client_log(args[0].i32 >= 2 ? LOG_ERROR : args[0].i32 == 1 ? LOG_WARN : LOG_INFO, "%s: %.*s", resource->folder, (int)length, text);
         return NULL;
 }
 
-static wasm_trap_t *module_notify(void *env, wasmtime_caller_t *caller, const wasmtime_val_t *args, size_t count, wasmtime_val_t *results, size_t result_count)
+static wasm_trap_t *module_notify(void *env, wasmtime_caller_t *caller, wasmtime_val_raw_t *args, size_t count)
 {
         (void)count;
-        (void)results;
-        (void)result_count;
-        u32 length = (u32)args[1].of.i32;
-        const char *text = module_text_at(env, caller, (u32)args[0].of.i32, length);
+        u32 length = (u32)args[1].i32;
+        const char *text = module_text_at(env, caller, (u32)args[0].i32, length);
         if (!text) {
                 return module_trap("notify was given text outside the module's memory");
         }
@@ -88,43 +84,37 @@ static wasm_trap_t *module_notify(void *env, wasmtime_caller_t *caller, const wa
         return NULL;
 }
 
-static wasm_trap_t *module_keep(void *env, wasmtime_caller_t *caller, const wasmtime_val_t *args, size_t count, wasmtime_val_t *results, size_t result_count)
+static wasm_trap_t *module_keep(void *env, wasmtime_caller_t *caller, wasmtime_val_raw_t *args, size_t count)
 {
         (void)caller;
         (void)count;
-        (void)results;
-        (void)result_count;
         Resource *resource = env;
-        if ((u32)args[0].of.i32 >= 2) {
+        if ((u32)args[0].i32 >= 2) {
                 return module_trap("keep takes slot 0 or 1");
         }
-        resource->kept[args[0].of.i32] = args[1].of.i64;
+        resource->kept[args[0].i32] = args[1].i64;
         return NULL;
 }
 
-static wasm_trap_t *module_kept(void *env, wasmtime_caller_t *caller, const wasmtime_val_t *args, size_t count, wasmtime_val_t *results, size_t result_count)
+static wasm_trap_t *module_kept(void *env, wasmtime_caller_t *caller, wasmtime_val_raw_t *args, size_t count)
 {
         (void)caller;
         (void)count;
-        (void)result_count;
         Resource *resource = env;
-        if ((u32)args[0].of.i32 >= 2) {
+        if ((u32)args[0].i32 >= 2) {
                 return module_trap("kept takes slot 0 or 1");
         }
-        results[0].kind = WASMTIME_I64;
-        results[0].of.i64 = resource->kept[args[0].of.i32];
+        args[0].i64 = resource->kept[args[0].i32];
         return NULL;
 }
 
-static wasm_trap_t *module_now(void *env, wasmtime_caller_t *caller, const wasmtime_val_t *args, size_t count, wasmtime_val_t *results, size_t result_count)
+static wasm_trap_t *module_now(void *env, wasmtime_caller_t *caller, wasmtime_val_raw_t *args, size_t count)
 {
         (void)env;
         (void)caller;
         (void)args;
         (void)count;
-        (void)result_count;
-        results[0].kind = WASMTIME_I64;
-        results[0].of.i64 = (s64)GetTickCount64();
+        args[0].i64 = (s64)GetTickCount64();
         return NULL;
 }
 
@@ -132,14 +122,12 @@ static char module_texts[8][1024];
 static u32 module_text_args[8];
 static u32 module_text_count;
 
-static wasm_trap_t *module_text(void *env, wasmtime_caller_t *caller, const wasmtime_val_t *args, size_t count, wasmtime_val_t *results, size_t result_count)
+static wasm_trap_t *module_text(void *env, wasmtime_caller_t *caller, wasmtime_val_raw_t *args, size_t count)
 {
         (void)count;
-        (void)results;
-        (void)result_count;
-        u32 index = (u32)args[0].of.i32;
-        u32 length = (u32)args[2].of.i32;
-        const char *text = module_text_at(env, caller, (u32)args[1].of.i32, length);
+        u32 index = (u32)args[0].i32;
+        u32 length = (u32)args[2].i32;
+        const char *text = module_text_at(env, caller, (u32)args[1].i32, length);
         if (!text || index >= 32) {
                 return module_trap("a native's text was given outside the module's memory, or for an argument past 32");
         }
@@ -224,17 +212,16 @@ void module_events_next_frame(void)
         module_event_queue = delivered;
 }
 
-static wasm_trap_t *module_emit(void *env, wasmtime_caller_t *caller, const wasmtime_val_t *args, size_t count, wasmtime_val_t *results, size_t result_count)
+static wasm_trap_t *module_emit(void *env, wasmtime_caller_t *caller, wasmtime_val_raw_t *args, size_t count)
 {
         (void)count;
-        (void)result_count;
         Resource *resource = env;
-        u32 to_size = (u32)args[1].of.i32;
-        u32 name_size = (u32)args[3].of.i32;
-        u32 data_size = (u32)args[5].of.i32;
-        const char *to = module_text_at(resource, caller, (u32)args[0].of.i32, to_size);
-        const char *name = module_text_at(resource, caller, (u32)args[2].of.i32, name_size);
-        const char *data = module_text_at(resource, caller, (u32)args[4].of.i32, data_size);
+        u32 to_size = (u32)args[1].i32;
+        u32 name_size = (u32)args[3].i32;
+        u32 data_size = (u32)args[5].i32;
+        const char *to = module_text_at(resource, caller, (u32)args[0].i32, to_size);
+        const char *name = module_text_at(resource, caller, (u32)args[2].i32, name_size);
+        const char *data = module_text_at(resource, caller, (u32)args[4].i32, data_size);
         if (!to || !name || !data || to_size >= sizeof module_events[0][0].to || name_size == 0) {
                 return module_trap("emit was given its target, name or arguments outside the module's memory");
         }
@@ -247,43 +234,39 @@ static wasm_trap_t *module_emit(void *env, wasmtime_caller_t *caller, const wasm
                 event->record = record;
                 (*queued)++;
         }
-        results[0].kind = WASMTIME_I32;
-        results[0].of.i32 = record != NULL;
+        args[0].i32 = record != NULL;
         return NULL;
 }
 
-static wasm_trap_t *module_next_event(void *env, wasmtime_caller_t *caller, const wasmtime_val_t *args, size_t count, wasmtime_val_t *results, size_t result_count)
+static wasm_trap_t *module_next_event(void *env, wasmtime_caller_t *caller, wasmtime_val_raw_t *args, size_t count)
 {
         (void)count;
-        (void)result_count;
         Resource *resource = env;
         int delivered = module_event_queue ^ 1;
         u32 size = 0;
         while (resource->event_at < module_event_counts[delivered]) {
                 ModuleEvent *event = &module_events[delivered][resource->event_at];
                 if (!event->to[0] || _stricmp(event->to, resource->folder) == 0) {
-                        size = module_hand(resource, caller, (u32)args[0].of.i32, (u32)args[1].of.i32, event->record, event->size);
-                        resource->event_at += (u32)args[1].of.i32 >= size;
+                        size = module_hand(resource, caller, (u32)args[0].i32, (u32)args[1].i32, event->record, event->size);
+                        resource->event_at += (u32)args[1].i32 >= size;
                         break;
                 }
                 resource->event_at++;
         }
-        results[0].kind = WASMTIME_I32;
-        results[0].of.i32 = (s32)size;
+        args[0].i32 = (s32)size;
         return NULL;
 }
 
-static wasm_trap_t *module_export_call(void *env, wasmtime_caller_t *caller, const wasmtime_val_t *args, size_t count, wasmtime_val_t *results, size_t result_count)
+static wasm_trap_t *module_export_call(void *env, wasmtime_caller_t *caller, wasmtime_val_raw_t *args, size_t count)
 {
         (void)count;
-        (void)result_count;
         Resource *resource = env;
-        u32 target_size = (u32)args[1].of.i32;
-        u32 name_size = (u32)args[3].of.i32;
-        u32 data_size = (u32)args[5].of.i32;
-        const char *target = module_text_at(resource, caller, (u32)args[0].of.i32, target_size);
-        const char *name = module_text_at(resource, caller, (u32)args[2].of.i32, name_size);
-        const char *data = module_text_at(resource, caller, (u32)args[4].of.i32, data_size);
+        u32 target_size = (u32)args[1].i32;
+        u32 name_size = (u32)args[3].i32;
+        u32 data_size = (u32)args[5].i32;
+        const char *target = module_text_at(resource, caller, (u32)args[0].i32, target_size);
+        const char *name = module_text_at(resource, caller, (u32)args[2].i32, name_size);
+        const char *data = module_text_at(resource, caller, (u32)args[4].i32, data_size);
         if (!target || !name || !data) {
                 return module_trap("export_call was given its resource, name or arguments outside the module's memory");
         }
@@ -322,32 +305,27 @@ static wasm_trap_t *module_export_call(void *env, wasmtime_caller_t *caller, con
                         memcpy(resource->answer + 2, refused, length);
                 }
         }
-        results[0].kind = WASMTIME_I32;
-        results[0].of.i32 = status;
+        args[0].i32 = status;
         return NULL;
 }
 
-static wasm_trap_t *module_export_args(void *env, wasmtime_caller_t *caller, const wasmtime_val_t *args, size_t count, wasmtime_val_t *results, size_t result_count)
+static wasm_trap_t *module_export_args(void *env, wasmtime_caller_t *caller, wasmtime_val_raw_t *args, size_t count)
 {
         (void)count;
-        (void)result_count;
         ModuleCall *call = module_call_depth ? &module_calls[module_call_depth - 1] : NULL;
         if (!call || call->callee != env) {
                 return module_trap("export_args was called outside an export");
         }
-        results[0].kind = WASMTIME_I32;
-        results[0].of.i32 = (s32)module_hand(env, caller, (u32)args[0].of.i32, (u32)args[1].of.i32, call->record, call->size);
+        args[0].i32 = (s32)module_hand(env, caller, (u32)args[0].i32, (u32)args[1].i32, call->record, call->size);
         return NULL;
 }
 
-static wasm_trap_t *module_export_return(void *env, wasmtime_caller_t *caller, const wasmtime_val_t *args, size_t count, wasmtime_val_t *results, size_t result_count)
+static wasm_trap_t *module_export_return(void *env, wasmtime_caller_t *caller, wasmtime_val_raw_t *args, size_t count)
 {
         (void)count;
-        (void)results;
-        (void)result_count;
         ModuleCall *call = module_call_depth ? &module_calls[module_call_depth - 1] : NULL;
-        u32 size = (u32)args[2].of.i32;
-        const char *answer = module_text_at(env, caller, (u32)args[1].of.i32, size);
+        u32 size = (u32)args[2].i32;
+        const char *answer = module_text_at(env, caller, (u32)args[1].i32, size);
         if (!call || call->callee != env || !answer) {
                 return module_trap("export_return was called outside an export, or with its answer outside the module's memory");
         }
@@ -357,52 +335,64 @@ static wasm_trap_t *module_export_return(void *env, wasmtime_caller_t *caller, c
         if (call->answer) {
                 memcpy(call->answer, answer, size);
         }
-        call->ok = args[0].of.i32 != 0;
+        call->ok = args[0].i32 != 0;
         return NULL;
 }
 
-static wasm_trap_t *module_export_result(void *env, wasmtime_caller_t *caller, const wasmtime_val_t *args, size_t count, wasmtime_val_t *results, size_t result_count)
+static wasm_trap_t *module_export_result(void *env, wasmtime_caller_t *caller, wasmtime_val_raw_t *args, size_t count)
 {
         (void)count;
-        (void)result_count;
         Resource *resource = env;
-        results[0].kind = WASMTIME_I32;
-        results[0].of.i32 = resource->answer ? (s32)module_hand(resource, caller, (u32)args[0].of.i32, (u32)args[1].of.i32, resource->answer, resource->answer_size) : 0;
+        args[0].i32 = resource->answer ? (s32)module_hand(resource, caller, (u32)args[0].i32, (u32)args[1].i32, resource->answer, resource->answer_size) : 0;
         return NULL;
 }
 
-static wasm_trap_t *module_keys(void *env, wasmtime_caller_t *caller, const wasmtime_val_t *args, size_t count, wasmtime_val_t *results, size_t result_count)
+static wasm_trap_t *module_keys(void *env, wasmtime_caller_t *caller, wasmtime_val_raw_t *args, size_t count)
 {
         (void)count;
-        (void)result_count;
-        results[0].kind = WASMTIME_I32;
-        results[0].of.i32 = (s32)module_hand(env, caller, (u32)args[0].of.i32, (u32)args[1].of.i32, (const char *)client_keys, sizeof client_keys);
+        args[0].i32 = (s32)module_hand(env, caller, (u32)args[0].i32, (u32)args[1].i32, (const char *)client_keys, sizeof client_keys);
         return NULL;
 }
 
-static wasm_trap_t *module_resource_name(void *env, wasmtime_caller_t *caller, const wasmtime_val_t *args, size_t count, wasmtime_val_t *results, size_t result_count)
+static wasm_trap_t *module_resource_name(void *env, wasmtime_caller_t *caller, wasmtime_val_raw_t *args, size_t count)
 {
         (void)count;
-        (void)result_count;
         Resource *resource = env;
-        results[0].kind = WASMTIME_I32;
-        results[0].of.i32 = (s32)module_hand(resource, caller, (u32)args[0].of.i32, (u32)args[1].of.i32, resource->folder, (u32)strlen(resource->folder));
+        args[0].i32 = (s32)module_hand(resource, caller, (u32)args[0].i32, (u32)args[1].i32, resource->folder, (u32)strlen(resource->folder));
         return NULL;
 }
 
-static wasm_trap_t *module_invoke(void *env, wasmtime_caller_t *caller, const wasmtime_val_t *args, size_t count, wasmtime_val_t *results, size_t result_count)
+static wasm_trap_t *module_global(void *env, wasmtime_caller_t *caller, wasmtime_val_raw_t *args, size_t count)
 {
         (void)count;
-        (void)result_count;
+        u32 width = (u32)args[2].i32;
+        u32 at = (u32)args[3].i32;
+        bool write = args[4].i32 != 0;
+        u8 *global = natives_global((u32)args[0].i32, (u32)args[1].i32, width);
+        size_t size = 0;
+        u8 *memory = module_memory(env, caller, &size);
+        bool done = global && memory && (u64)at + width <= size;
+        if (done && write) {
+                memcpy(global, memory + at, width);
+        } else if (done) {
+                memcpy(memory + at, global, width);
+        }
+        args[0].i32 = done;
+        return NULL;
+}
+
+static wasm_trap_t *module_invoke(void *env, wasmtime_caller_t *caller, wasmtime_val_raw_t *args, size_t count)
+{
+        (void)count;
         Resource *resource = env;
         size_t size = 0;
         u8 *memory = module_memory(resource, caller, &size);
-        u64 hash = (u64)args[0].of.i64;
-        u32 at = (u32)args[1].of.i32;
-        u32 given = (u32)args[2].of.i32;
-        u32 outs = (u32)args[3].of.i32;
-        u32 out = (u32)args[4].of.i32;
-        u32 room = (u32)args[5].of.i32;
+        u64 hash = (u64)args[0].i64;
+        u32 at = (u32)args[1].i32;
+        u32 given = (u32)args[2].i32;
+        u32 outs = (u32)args[3].i32;
+        u32 out = (u32)args[4].i32;
+        u32 room = (u32)args[5].i32;
         u32 written = 4 + 2 * (u32)__builtin_popcount(outs);
         u32 texts = module_text_count;
         module_text_count = 0;
@@ -433,8 +423,7 @@ static wasm_trap_t *module_invoke(void *env, wasmtime_caller_t *caller, const wa
         for (u32 k = 0; k < used; k++) {
                 memcpy(memory + out + 32 + 16 * k, scratch[k], 16);
         }
-        results[0].kind = WASMTIME_I32;
-        results[0].of.i32 = done;
+        args[0].i32 = done;
         return NULL;
 }
 
@@ -489,6 +478,7 @@ bool module_load(Resource *resource)
                 { "kept", module_kept, 1, { WASM_I32 }, 1, WASM_I64 },
                 { "keys", module_keys, 2, { WASM_I32, WASM_I32 }, 1, WASM_I32 },
                 { "resource_name", module_resource_name, 2, { WASM_I32, WASM_I32 }, 1, WASM_I32 },
+                { "global", module_global, 5, { WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32 }, 1, WASM_I32 },
                 { "emit", module_emit, 6, { WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32 }, 1, WASM_I32 },
                 { "next_event", module_next_event, 2, { WASM_I32, WASM_I32 }, 1, WASM_I32 },
                 { "export_call", module_export_call, 6, { WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32 }, 1, WASM_I32 },
@@ -526,7 +516,7 @@ bool module_load(Resource *resource)
                 }
                 const char *spaces[] = { "engine", "env" };
                 for (size_t k = 0; k < 2 && !error; k++) {
-                        error = wasmtime_linker_define_func(resource->linker, spaces[k], strlen(spaces[k]), imports[i].name, strlen(imports[i].name), types[i], imports[i].callback, resource, NULL);
+                        error = wasmtime_linker_define_func_unchecked(resource->linker, spaces[k], strlen(spaces[k]), imports[i].name, strlen(imports[i].name), types[i], imports[i].callback, resource, NULL);
                 }
         }
         wasm_trap_t *trap = NULL;
