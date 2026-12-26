@@ -69,6 +69,7 @@ The `Resource` block runs once when the resource starts.
 | `engine::clearTimer(id)` | Stop a timer |
 | `engine::onTick(fn)` | Run `fn` every frame |
 | `engine::offTick(id)` | Stop a tick handler |
+| `engine::onStop(fn)` | Run `fn` when the resource stops |
 | `engine::on(name, fn)` | Listen to an event |
 | `engine::once(name, fn)` | Listen to the next event only |
 | `engine::emit(name, args...)` | Send an event to every resource |
@@ -126,6 +127,7 @@ Natives are lower case, such as `player.player_ped_id()`.
 | `.Timer` | A timer fired *(`id`)* |
 | `.Local` | An event arrived *(`name`, `args`)* |
 | `.Export` | An export was called *(`name`, `args`, `caller`)* |
+| `.Stop` | The resource is stopping |
 
 Answer an `.Export` event with `engine.answer(value)`.
 
