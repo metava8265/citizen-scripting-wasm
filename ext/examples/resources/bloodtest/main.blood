@@ -4,6 +4,7 @@ pub struct State { every: u64 }
 
 pub fn start() -> State needs { engine.Host } {
         engine.log("bloodtest started")
+        engine.log("joaat adder ${engine.joaat("adder")}")
         engine.add_export("ping")
         State { every: engine.set_interval(5000) }
 }

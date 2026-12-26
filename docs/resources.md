@@ -63,6 +63,7 @@ The `Resource` block runs once when the resource starts.
 | `engine::warn(...)` | Write a warning |
 | `engine::error(...)` | Write an error |
 | `engine::notify(text)` | Show a banner |
+| `engine::joaat(text)` | The hash of a name, such as a model |
 | `engine::nowMs()` | A clock in milliseconds |
 | `engine::setTimeout(ms, fn)` | Run `fn` once after `ms` |
 | `engine::setInterval(ms, fn)` | Run `fn` every `ms` |
@@ -143,6 +144,7 @@ Answer an `.Export` event with `engine.answer(value)`.
 | `engine.warn(text)` | Write a warning |
 | `engine.error(text)` | Write an error |
 | `engine.notify(text)` | Show a banner |
+| `engine.joaat(text)` | The hash of a name, such as a model |
 | `engine.now_ms()` | A clock in milliseconds |
 | `engine.set_timeout(ms)` | A `.Timer` event once after `ms` |
 | `engine.set_interval(ms)` | A `.Timer` event every `ms` |

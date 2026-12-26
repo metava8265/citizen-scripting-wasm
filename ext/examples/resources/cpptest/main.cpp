@@ -3,6 +3,7 @@
 Resource
 {
         engine::log("cpptest started");
+        engine::log("joaat adder", engine::joaat("adder"), "GET_HASH_KEY adder", (uint32_t)MISC::GET_HASH_KEY("adder"));
         engine::onKeyDown([](int vk) {
                 if (vk == 0x74) {
                         engine::log("cpptest saw F5");

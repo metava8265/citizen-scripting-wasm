@@ -150,6 +150,20 @@ priv fn bit_set(bytes: [u8], key: u32) -> bool {
         at < bytes.len() && ((bytes[at].to_u64() >> (key % 8).to_u64()) & 1) == 1
 }
 
+pub fn joaat(text: str) -> u32 {
+        let hash: u64 = 0
+        for b in std.bytes.of_str(text) {
+                let c = if b >= 65 && b <= 90 { b.to_u64() + 32 } else { b.to_u64() }
+                hash = (hash + c) & 0xFFFFFFFF
+                hash = (hash + (hash << 10)) & 0xFFFFFFFF
+                hash = hash ^ (hash >> 6)
+        }
+        hash = (hash + (hash << 3)) & 0xFFFFFFFF
+        hash = hash ^ (hash >> 11)
+        hash = (hash + (hash << 15)) & 0xFFFFFFFF
+        hash.to_u32()
+}
+
 pub fn is_key_down(key: u32) -> bool needs { Host } {
         let s = take_sdk()
         defer { put_sdk(move s) }
