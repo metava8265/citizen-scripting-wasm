@@ -19,7 +19,12 @@ Resource
         engine::on("greet", [](std::string who) {
                 engine::log("greeted by", who, "from", engine::getInvokingResource());
         });
+        engine::on("fromDotnet", [](Vector3 at, Entity who, int number, std::string text) {
+                engine::log("dotnettest sent", at, who, number, text);
+        });
         engine::setInterval(5000, [] {
+                engine::Result hello = engine::callExport("dotnettest", "hello", "cpptest");
+                engine::log("dotnettest's hello export answered", hello.ok ? hello.value.asText() : hello.error);
                 engine::log("this script hash", (uint32_t)SCRIPT::GET_HASH_OF_THIS_SCRIPT_NAME(), "shared is", engine::joaat("shared"), "thread", SCRIPT::GET_ID_OF_THIS_THREAD());
                 engine::Result pong = engine::callExport("bloodtest", "ping");
                 engine::log("bloodtest's ping export answered", pong.ok ? pong.value.asText() : pong.error);

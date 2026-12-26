@@ -1,6 +1,8 @@
 # Mods
 
-Mods are files the game reads instead of its own, these go in `mods/`.
+Mods are files the game reads instead of its own.
+
+They go in `mods/`.
 
 See [ext/examples/mods](../ext/examples/mods) for an example.
 

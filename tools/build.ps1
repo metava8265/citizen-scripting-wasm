@@ -85,8 +85,8 @@ function Blood() {
         return $exe
 }
 
-if ($args.Count -ne 1 -or -not (Test-Path -LiteralPath $args[0] -PathType Leaf) -or @(".c", ".cpp", ".blood") -notcontains [System.IO.Path]::GetExtension($args[0])) {
-        Fail "usage: build.ps1 <file>.c|.cpp|.blood"
+if ($args.Count -ne 1 -or -not (Test-Path -LiteralPath $args[0] -PathType Leaf) -or @(".c", ".cpp", ".blood", ".cs") -notcontains [System.IO.Path]::GetExtension($args[0])) {
+        Fail "usage: build.ps1 <file>.c|.cpp|.blood|.cs"
 }
 $source = (Resolve-Path -LiteralPath $args[0]).Path
 $output = [System.IO.Path]::ChangeExtension($source, ".wasm")
@@ -94,15 +94,42 @@ $output = [System.IO.Path]::ChangeExtension($source, ".wasm")
 $natives = Join-Path $root "ext\natives"
 $newest = @("natives.json", "hashes-1.0.2.1.txt") | ForEach-Object { (Get-Item -LiteralPath (Join-Path $natives $_)).LastWriteTimeUtc }
 $newest = @($newest + (Get-Item -LiteralPath (Join-Path $PSScriptRoot "natives.ps1")).LastWriteTimeUtc | Sort-Object)[-1]
-$current = @("natives.h", "natives.blood") | Where-Object { (Test-Path -LiteralPath (Join-Path $natives $_)) -and (Get-Item -LiteralPath (Join-Path $natives $_)).LastWriteTimeUtc -ge $newest }
-if (@($current).Count -ne 2) {
+$current = @("natives.h", "natives.blood", "natives.cs") | Where-Object { (Test-Path -LiteralPath (Join-Path $natives $_)) -and (Get-Item -LiteralPath (Join-Path $natives $_)).LastWriteTimeUtc -ge $newest }
+if (@($current).Count -ne 3) {
         & (Join-Path $PSScriptRoot "natives.ps1")
         if ($LASTEXITCODE -ne 0) {
                 Fail "the native bindings couldn't be generated"
         }
 }
 
-if ($source.EndsWith(".blood")) {
+if ($source.EndsWith(".cs")) {
+        $dotnet = Tool (Fetched "dotnet" "10.0.203" "dotnet-sdk-10.0.203-win-x64.zip" "cec8a6aeb262d61e8f23eb22540218eb44b6e510920f3dd2fb91080c44532121" "https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.203/" { param($top) Tool $top "dotnet" }) "dotnet"
+        $wasi = Fetched "dotnet-wasi-sdk" "29.0" "wasi-sdk-29.0-x86_64-windows.tar.gz" "6c19b820577486f00332ad8d04ac506da67b0892316b8d485371a58cbf216dee" "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-29/" { param($top) Tool (Join-Path $top "bin") "clang" }
+        $work = Join-Path ([System.IO.Path]::GetTempPath()) ("dotnet-" + [System.Guid]::NewGuid().ToString("N"))
+        try {
+                New-Item -ItemType Directory -Force -Path $work | Out-Null
+                $files = @{
+                        "resource.csproj" = "<Project Sdk=`"Microsoft.NET.Sdk`">`n  <PropertyGroup>`n    <OutputType>Library</OutputType>`n    <TargetFramework>net10.0</TargetFramework>`n    <RuntimeIdentifier>wasi-wasm</RuntimeIdentifier>`n    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>`n    <PublishTrimmed>true</PublishTrimmed>`n    <SelfContained>true</SelfContained>`n    <MSBuildEnableWorkloadResolver>false</MSBuildEnableWorkloadResolver>`n    <InvariantGlobalization>true</InvariantGlobalization>`n    <OptimizationPreference>Size</OptimizationPreference>`n    <DebugType>none</DebugType>`n    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>`n  </PropertyGroup>`n  <ItemGroup>`n    <Compile Include=`"$(Join-Path $root 'scripthook.cs')`" />`n    <Compile Include=`"$(Join-Path $natives 'natives.cs')`" />`n    <Compile Include=`"$source`" />`n    <PackageReference Include=`"Microsoft.DotNet.ILCompiler.LLVM`" Version=`"10.0.0-rc.1.26357.1`" />`n    <PackageReference Include=`"runtime.`$(NETCoreSdkPortableRuntimeIdentifier).Microsoft.DotNet.ILCompiler.LLVM`" Version=`"10.0.0-rc.1.26357.1`" />`n  </ItemGroup>`n</Project>`n"
+                        "NuGet.Config" = "<?xml version=`"1.0`" encoding=`"utf-8`"?>`n<configuration>`n  <packageSources>`n    <clear />`n    <add key=`"nuget.org`" value=`"https://api.nuget.org/v3/index.json`" />`n    <add key=`"dotnet-experimental`" value=`"https://pkgs.dev.azure.com/dnceng/public/_packaging/dotnet-experimental/nuget/v3/index.json`" />`n  </packageSources>`n</configuration>`n"
+                }
+                foreach ($name in $files.Keys) {
+                        [System.IO.File]::WriteAllText((Join-Path $work $name), $files[$name], $encoding)
+                }
+                $env:DOTNET_CLI_TELEMETRY_OPTOUT = "1"
+                $env:DOTNET_NOLOGO = "1"
+                $env:NUGET_PACKAGES = Join-Path $root "build\nuget"
+                & $dotnet publish (Join-Path $work "resource.csproj") -c Release -o (Join-Path $work "out") -p:IlcLlvmTarget=wasm32-wasi -p:LinkerFlavor=lld "-p:WASI_SDK_PATH=$wasi" | Where-Object { $_ -match "error|warning" -and $_ -notmatch "Wasi SDK version|Woverride-module|warning generated" }
+                if ($LASTEXITCODE -ne 0) {
+                        Fail "$source didn't compile"
+                }
+                Copy-Item -LiteralPath (Join-Path $work "out\resource.wasm") -Destination $output -Force
+        } finally {
+                Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+                foreach ($name in @("DOTNET_CLI_TELEMETRY_OPTOUT", "DOTNET_NOLOGO", "NUGET_PACKAGES")) {
+                        Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
+                }
+        }
+} elseif ($source.EndsWith(".blood")) {
         $blood = Blood
         $sdk = WasiSdk
         $work = Join-Path ([System.IO.Path]::GetTempPath()) ("blood-" + [System.Guid]::NewGuid().ToString("N"))
@@ -110,12 +137,13 @@ if ($source.EndsWith(".blood")) {
                 foreach ($folder in @("engine", "resource", "glue")) {
                         New-Item -ItemType Directory -Force -Path (Join-Path $work $folder) | Out-Null
                 }
-                foreach ($name in @("package.blood", "host.blood", "runtime.blood", "value.blood", "ext\natives\natives.blood")) {
+                foreach ($name in @("scripthook.blood", "ext\natives\natives.blood")) {
                         Copy-Item -LiteralPath (Join-Path $root $name) -Destination (Join-Path $work "engine")
                 }
                 Copy-Item -LiteralPath $source -Destination (Join-Path $work "resource")
                 $files = @{
                         "workspace.blood" = "Workspace { members: [`"engine`", `"resource`", `"glue`"] }`n"
+                        "engine\package.blood" = "Package {`n        name: `"engine`"`n        ffi: Ffi {`n                symbols: [`"log`", `"now`", `"native`", `"native_text`", `"notify`", `"emit`", `"next_event`", `"export_call`", `"export_args`", `"export_return`", `"export_result`", `"keep`", `"kept`", `"keys`", `"resource_name`", `"metadata`", `"global`"]`n                common: Link { ld_flags: [`"--allow-undefined`"] }`n        }`n}`n"
                         "resource\package.blood" = "Package {`n        name: `"resource`"`n        deps: [Dep { name: `"engine`", allow_ffi: true }]`n}`n"
                         "glue\package.blood" = "Package {`n        name: `"glue`"`n        deps: [Dep { name: `"engine`", allow_ffi: true }, Dep { name: `"resource`" }]`n        ffi: Ffi {`n                symbols: [`"__engine_*`"]`n                common: Link { ld_flags: [`"--allow-undefined`"] }`n        }`n}`n"
                         "glue\glue.blood" = "namespace glue`n`n@export(`"__engine_start`") pub fn engine_start() needs { engine.Host } {`n        engine.run_start<resource.State>() { => resource.start() }`n}`n`n@export(`"__engine_tick`") pub fn engine_tick(now: i64) needs { engine.Host } {`n        engine.run_tick<resource.State>(now) { mut s, e => resource.event(mut s, e) }`n}`n`n@export(`"__engine_export`") pub fn engine_export() needs { engine.Host } {`n        engine.run_export<resource.State>() { mut s, e => resource.event(mut s, e) }`n}`n`n@export(`"__engine_stop`") pub fn engine_stop() needs { engine.Host } {`n        engine.run_stop<resource.State>() { mut s, e => resource.event(mut s, e) }`n}`n"

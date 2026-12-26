@@ -9,6 +9,11 @@ $bloodTypes = @{ "int" = "i32"; "BOOL" = "bool"; "float" = "f32"; "Entity" = "en
 $bloodResults = @{ "void" = $null; "int" = "i32"; "BOOL" = "bool"; "float" = "f32"; "Entity" = "engine.Entity"; "Vector3" = "engine.Vector3" }
 $bloodPuts = @{ "int" = "int"; "BOOL" = "bool"; "float" = "float"; "Entity" = "entity"; "Vector3" = "vector" }
 $bloodTakes = @{ "int" = "integer"; "BOOL" = "boolean"; "float" = "number"; "Entity" = "entity"; "Vector3" = "vector" }
+$csTypes = @{ "int" = "int"; "BOOL" = "bool"; "float" = "float"; "Entity" = "Entity"; "Vector3" = "Vector3"; "const char*" = "string"; "Any*" = "ref Any"; "Any&" = "ref Any"; "int*" = "ref int"; "float*" = "ref float"; "BOOL*" = "ref bool"; "Vector3*" = "ref Vector3"; "Entity*" = "ref Entity" }
+$csResults = @{ "void" = "void"; "int" = "int"; "BOOL" = "bool"; "float" = "float"; "Entity" = "Entity"; "Vector3" = "Vector3" }
+$csRuns = @{ "void" = "Run"; "int" = "RunInt"; "BOOL" = "RunBool"; "float" = "RunFloat"; "Entity" = "RunEntity"; "Vector3" = "RunVector" }
+$csTakes = @{ "any" = "TookAny"; "int" = "TookInt"; "float" = "TookFloat"; "bool" = "TookBool"; "vector" = "TookVector"; "entity" = "TookEntity" }
+$csKeywords = @("abstract", "as", "base", "bool", "break", "byte", "case", "catch", "char", "checked", "class", "const", "continue", "decimal", "default", "delegate", "do", "double", "else", "enum", "event", "explicit", "extern", "false", "finally", "fixed", "float", "for", "foreach", "goto", "if", "implicit", "in", "int", "interface", "internal", "is", "lock", "long", "namespace", "new", "null", "object", "operator", "out", "override", "params", "private", "protected", "public", "readonly", "ref", "return", "sbyte", "sealed", "short", "sizeof", "stackalloc", "static", "string", "struct", "switch", "this", "throw", "true", "try", "typeof", "uint", "ulong", "unchecked", "unsafe", "ushort", "using", "virtual", "void", "volatile", "while", "call", "result")
 $outs = @{ "Any*" = "any"; "Any&" = "any"; "int*" = "int"; "float*" = "float"; "BOOL*" = "bool"; "Vector3*" = "vector"; "Entity*" = "entity" }
 $cppKeywords = @("alignas", "alignof", "and", "asm", "auto", "bool", "break", "case", "catch", "char", "class", "const", "continue", "default", "delete", "do", "double", "else", "enum", "explicit", "export", "extern", "false", "float", "for", "friend", "goto", "if", "inline", "int", "long", "mutable", "namespace", "new", "not", "operator", "or", "private", "protected", "public", "register", "return", "short", "signed", "sizeof", "static", "struct", "switch", "template", "this", "throw", "true", "try", "typedef", "typename", "union", "unsigned", "using", "virtual", "void", "volatile", "while", "call", "args")
 $bloodKeywords = @("as", "assert", "break", "catch", "const", "continue", "defer", "else", "enum", "errdefer", "extern", "fail", "fails", "false", "fn", "for", "if", "impl", "in", "is", "let", "linear", "loop", "match", "move", "mut", "namespace", "needs", "priv", "provide", "pub", "return", "self", "service", "struct", "test", "trait", "true", "try", "type", "use", "where", "while", "call", "engine")
@@ -148,8 +153,62 @@ foreach ($row in $rows) {
         $blood.AddRange([string[]]@("}", ""))
 }
 
+$cs = New-Object System.Collections.Generic.List[string]
+$space = $null
+foreach ($row in $rows) {
+        if ($row.Space -cne $space) {
+                if ($null -ne $space) {
+                        $cs.RemoveAt($cs.Count - 1)
+                        $cs.AddRange([string[]]@("}", ""))
+                }
+                $space = $row.Space
+                $cs.Add("public static class $space {")
+        }
+        $names = Unique @($row.Params | ForEach-Object { $_[1] }) $csKeywords
+        $signature = @()
+        for ($i = 0; $i -lt $row.Params.Count; $i++) {
+                $signature += $csTypes[$row.Params[$i][0]] + " " + $names[$i]
+        }
+        $cs.Add(("        public static {0} {1}({2})" -f $csResults[$row.Result], $row.Name, ($signature -join ", ")))
+        $cs.Add("        {")
+        $cs.Add("                NativeCall call = default;")
+        $taken = @()
+        for ($i = 0; $i -lt $row.Params.Count; $i++) {
+                $kind = $row.Params[$i][0]
+                if ($outs.ContainsKey($kind)) {
+                        $cs.Add(("                call.Out({0});" -f $names[$i]))
+                        $taken += ,@($outs[$kind], $names[$i])
+                } else {
+                        $cs.Add(("                call.Put({0});" -f $names[$i]))
+                }
+        }
+        $run = "call.{0}(0x{1:X16}ul)" -f $csRuns[$row.Result], $row.Hash
+        if ($row.Result -eq "void") {
+                $cs.Add("                $run;")
+        } elseif ($taken.Count -eq 0) {
+                $cs.Add("                return $run;")
+        } else {
+                $cs.Add(("                {0} result = {1};" -f $csResults[$row.Result], $run))
+        }
+        for ($slot = 0; $slot -lt $taken.Count; $slot++) {
+                $cs.Add(("                {0} = call.{1}({2});" -f $taken[$slot][1], $csTakes[$taken[$slot][0]], $slot))
+        }
+        if ($row.Result -ne "void" -and $taken.Count -gt 0) {
+                $cs.Add("                return result;")
+        }
+        $cs.Add("        }")
+        $cs.Add("")
+}
+if ($null -ne $space) {
+        if ($cs[$cs.Count - 1] -eq "") {
+                $cs.RemoveAt($cs.Count - 1)
+        }
+        $cs.AddRange([string[]]@("}", ""))
+}
+
 $encoding = New-Object System.Text.UTF8Encoding $false
 [System.IO.File]::WriteAllText((Join-Path $natives "natives.h"), ($cpp -join "`n"), $encoding)
 [System.IO.File]::WriteAllText((Join-Path $natives "natives.blood"), (($blood -join "`n").TrimEnd("`n") + "`n"), $encoding)
-Write-Host ("{0} natives written to ext\natives\natives.h and ext\natives\natives.blood" -f $rows.Count)
+[System.IO.File]::WriteAllText((Join-Path $natives "natives.cs"), ($cs -join "`n"), $encoding)
+Write-Host ("{0} natives written to ext\natives\natives.h, natives.blood and natives.cs" -f $rows.Count)
 exit 0

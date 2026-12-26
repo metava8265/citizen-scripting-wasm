@@ -1,7 +1,0 @@
-Package {
-    name: "engine"
-    ffi: Ffi {
-        symbols: ["log", "now", "native", "native_text", "notify", "emit", "next_event", "export_call", "export_args", "export_return", "export_result", "keep", "kept", "keys", "resource_name", "metadata", "global"]
-        common: Link { ld_flags: ["--allow-undefined"] }
-    }
-}

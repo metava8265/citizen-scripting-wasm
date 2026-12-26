@@ -1,6 +1,8 @@
 # Resources
 
-Resources are written in C, C++ or Blood and compiled to WebAssembly *(`.wasm`)*, these go in `resources/`.
+Resources are written in C, C++, C# or Blood and compiled to WebAssembly *(`.wasm`)*.
+
+They go in `resources/`.
 
 See [ext/examples/resources](../ext/examples/resources) for one example per language.
 
@@ -44,9 +46,11 @@ An empty resource name reads the metadata of the resource asking.
 ./tools/build.ps1 resources/example/main.cpp
 ```
 
-This compiles one `.c`, `.cpp` or `.blood` file into a `.wasm` next to it.
+This compiles one `.c`, `.cpp`, `.blood` or `.cs` file into a `.wasm` next to it.
 
 On first use it downloads [wasi-sdk](https://github.com/WebAssembly/wasi-sdk) and [Blood](https://github.com/anomalyco/blood) into `build/`.
+
+A `.cs` file also downloads the [.NET SDK](https://dotnet.microsoft.com/) and the wasi-sdk version .NET needs.
 
 To use your own, set `WASI_SDK_PATH` or `BLOOD_PATH`.
 
@@ -186,6 +190,38 @@ Answer an `.Export` event with `engine.answer(value)`.
 
 Values are `engine.Value`: text, numbers, booleans, arrays, maps, `Vector3` and `Entity`.
 
+### C#
+
+```csharp
+public static class Resource {
+        public static void Start()
+        {
+                Engine.Log("example started");
+                Engine.SetInterval(5000, () => {
+                        Vector3 at = ENTITY.GET_ENTITY_COORDS(PLAYER.PLAYER_PED_ID(), 1);
+                        Engine.Log("the player is at", at);
+                });
+        }
+}
+```
+
+The SDK and every native are built in. `Resource.Start` runs once when the resource starts.
+
+The functions are the C++ ones in PascalCase, such as `Engine.SetInterval`.
+
+Handler arguments are converted to the types the handler takes:
+
+```csharp
+Engine.On("greet", (string who) => Engine.Log("greeted by", who));
+Engine.AddExport("hello", (string who) => "hello " + who);
+```
+
+`CallExport` returns a `Result` with `Ok`, `Value` and `Error`.
+
+`GetResourceMetadata` and `GetGlobal<T>` return `null` when nothing is there.
+
+An exception that leaves a handler is logged.
+
 ### C
 
 A C resource uses the host imports directly:
@@ -215,7 +251,7 @@ Keys read as up while the F7 console has focus, or the game window is not in fro
 
 ### Script globals
 
-Each game script has its own globals, at byte offsets in its data, such as `"shared"` at `0x1A0`.
+Each game script has its own globals, at byte offsets in its data, such as offset `0` of `"shared"`.
 
 A read or write is refused when the script is not loaded, or the offset is past its data.
 

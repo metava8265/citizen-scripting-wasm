@@ -1,7 +1,7 @@
 # Documentation
 
-- [Information](information.md)
 - [Building](building.md)
+- [Information](information.md)
 - [Installing](installing.md)
-- [Resources](resources.md)
 - [Mods](mods.md)
+- [Resources](resources.md)
