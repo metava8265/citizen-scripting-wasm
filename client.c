@@ -9,9 +9,9 @@
 #include <tlhelp32.h>
 
 wchar_t client_folder[520];
-#if __has_embed("ext/font/gta_art_deco_condensed_bold.ttf")
+#if __has_embed("ext/font/overlay.ttf")
 const u8 client_notice_face[] = {
-#embed "ext/font/gta_art_deco_condensed_bold.ttf"
+#embed "ext/font/overlay.ttf"
 };
 const size_t client_notice_face_size = sizeof client_notice_face;
 #else
@@ -55,27 +55,6 @@ static s64 client_last_frame = -1;
 static const u8 CLIENT_SHAPE[] = {
         0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x37, 0x48, 0x8D, 0x3D, 0, 0, 0, 0, 0x48, 0x89, 0xF9, 0xE8, 0, 0, 0, 0, 0x48, 0x8D, 0x5C, 0x24, 0x20, 0x48, 0x89, 0xD9, 0xE8, 0, 0, 0, 0, 0xC5, 0xF8, 0x10, 0x03, 0x48, 0x8B, 0x46, 0x08, 0x48, 0x89, 0xF9, 0xC5, 0xF8, 0x11, 0x00, 0x48, 0x83, 0xC4, 0x30, 0x5B, 0x5F, 0x5E, 0xE9, 0, 0, 0, 0, 0x48, 0x8B, 0x06, 0x48, 0xB9, 0x77, 0x8A, 0x9D, 0xF6, 0x1F, 0xF1, 0x71, 0x64, 0x48, 0x89, 0x08, 0xEB, 0xB7 };
 static const size_t CLIENT_SHAPE_RELATIVE[] = { 0x13, 0x1B, 0x28, 0x43 };
-
-static void client_log_open(void)
-{
-        AcquireSRWLockExclusive(&client_log_lock);
-        if (client_log_file != INVALID_HANDLE_VALUE) {
-                ReleaseSRWLockExclusive(&client_log_lock);
-                return;
-        }
-        wchar_t log[520];
-        wchar_t previous[520];
-        _snwprintf(log, sizeof log / sizeof *log, L"%ls\\scripthook.log", client_folder);
-        _snwprintf(previous, sizeof previous / sizeof *previous, L"%ls\\scripthook.previous.log", client_folder);
-        MoveFileExW(log, previous, MOVEFILE_REPLACE_EXISTING);
-        client_log_file = CreateFileW(log, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-        DWORD wrote = 0;
-        if (client_log_file != INVALID_HANDLE_VALUE && client_pending_size) {
-                WriteFile(client_log_file, client_pending, (DWORD)client_pending_size, &wrote, NULL);
-        }
-        client_pending_size = 0;
-        ReleaseSRWLockExclusive(&client_log_lock);
-}
 
 void client_log(s32 level, const char *format, ...)
 {
@@ -125,7 +104,7 @@ bool client_read_file(const wchar_t *path, size_t most, char **data, size_t *siz
         return true;
 }
 
-static void ini_trim(const char **from, const char **to)
+static void client_ini_trim(const char **from, const char **to)
 {
         while (*from < *to && (**from == ' ' || **from == '\t' || **from == '\r')) {
                 (*from)++;
@@ -135,7 +114,7 @@ static void ini_trim(const char **from, const char **to)
         }
 }
 
-bool ini_find(const char *text, const char *section, const char *key, char *out, size_t cap)
+bool client_ini_find(const char *text, const char *section, const char *key, char *out, size_t cap)
 {
         size_t section_length = strlen(section);
         size_t key_length = strlen(key);
@@ -146,7 +125,7 @@ bool ini_find(const char *text, const char *section, const char *key, char *out,
                 const char *from = line;
                 const char *to = end ? end : line + strlen(line);
                 line = end ? end + 1 : to;
-                ini_trim(&from, &to);
+                client_ini_trim(&from, &to);
                 if (from < to && *from == '[') {
                         inside = (size_t)(to - from) == section_length + 2 && to[-1] == ']' && _strnicmp(from + 1, section, section_length) == 0;
                         continue;
@@ -157,8 +136,8 @@ bool ini_find(const char *text, const char *section, const char *key, char *out,
                 }
                 const char *name_end = equals;
                 const char *value = equals + 1;
-                ini_trim(&from, &name_end);
-                ini_trim(&value, &to);
+                client_ini_trim(&from, &name_end);
+                client_ini_trim(&value, &to);
                 if ((size_t)(name_end - from) != key_length || _strnicmp(from, key, key_length) != 0) {
                         continue;
                 }
@@ -170,14 +149,14 @@ bool ini_find(const char *text, const char *section, const char *key, char *out,
         return false;
 }
 
-bool ini_next(const char **list, char *name, size_t cap)
+bool client_ini_next(const char **list, char *name, size_t cap)
 {
         while (**list) {
                 const char *comma = strchr(*list, ',');
                 const char *from = *list;
                 const char *to = comma ? comma : *list + strlen(*list);
                 *list = comma ? comma + 1 : to;
-                ini_trim(&from, &to);
+                client_ini_trim(&from, &to);
                 if (from < to) {
                         size_t length = (size_t)(to - from) < cap - 1 ? (size_t)(to - from) : cap - 1;
                         memcpy(name, from, length);
@@ -188,11 +167,11 @@ bool ini_next(const char **list, char *name, size_t cap)
         return false;
 }
 
-static int ini_listed(const char *list, const char *wanted)
+static int client_ini_listed(const char *list, const char *wanted)
 {
         char name[128];
         int at = 0;
-        while (ini_next(&list, name, sizeof name)) {
+        while (client_ini_next(&list, name, sizeof name)) {
                 if (_stricmp(name, wanted) == 0) {
                         return at;
                 }
@@ -205,8 +184,8 @@ static int client_compare(const void *left, const void *right)
 {
         const Resource *a = left;
         const Resource *b = right;
-        int a_at = ini_listed(client_order, a->folder);
-        int b_at = ini_listed(client_order, b->folder);
+        int a_at = client_ini_listed(client_order, a->folder);
+        int b_at = client_ini_listed(client_order, b->folder);
         if (a_at != b_at) {
                 return a_at < 0 ? 1 : b_at < 0 ? -1 : a_at - b_at;
         }
@@ -229,7 +208,7 @@ static bool client_read_resource(Resource *resource, const wchar_t *resources, c
                 client_log(LOG_WARN, "%s has no resource.ini, so it is not loaded", resource->folder);
                 return false;
         }
-        ini_find(text, "resource", "entry", resource->entry, sizeof resource->entry);
+        client_ini_find(text, "resource", "entry", resource->entry, sizeof resource->entry);
         free(text);
         if (!resource->entry[0]) {
                 client_log(LOG_WARN, "%s's resource.ini has no entry = <file>.wasm, so it is not loaded", resource->folder);
@@ -254,60 +233,6 @@ static u64 client_stamp(const Resource *resource)
         return stamp;
 }
 
-static void client_scan(void)
-{
-        wchar_t resources[520];
-        wchar_t path[520];
-        char *disable = client_disable;
-        char *text = NULL;
-        size_t size = 0;
-        _snwprintf(resources, sizeof resources / sizeof *resources, L"%ls\\resources", client_folder);
-        _snwprintf(path, sizeof path / sizeof *path, L"%ls\\resources.ini", resources);
-        if (client_read_file(path, 1u << 20, &text, &size)) {
-                ini_find(text, "resources", "order", client_order, sizeof client_order);
-                ini_find(text, "resources", "disable", client_disable, sizeof client_disable);
-                free(text);
-        }
-        _snwprintf(path, sizeof path / sizeof *path, L"%ls\\*", resources);
-        WIN32_FIND_DATAW found;
-        HANDLE search = FindFirstFileW(path, &found);
-        if (search == INVALID_HANDLE_VALUE) {
-                client_log(LOG_INFO, "There is no resources folder next to the scripthook (%ls), so no resources are loaded", resources);
-                return;
-        }
-        do {
-                if (!(found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || found.cFileName[0] == L'.') {
-                        continue;
-                }
-                if (client_count == sizeof client_resources / sizeof *client_resources) {
-                        client_log(LOG_WARN, "The resources folder has more than %zu resources, so the rest are not loaded", sizeof client_resources / sizeof *client_resources);
-                        break;
-                }
-                Resource *resource = &client_resources[client_count];
-                if (!client_read_resource(resource, resources, found.cFileName)) {
-                        continue;
-                }
-                if (ini_listed(disable, resource->folder) >= 0) {
-                        client_log(LOG_INFO, "%s is disabled in resources.ini, so it is not loaded", resource->folder);
-                        continue;
-                }
-                client_count++;
-        } while (FindNextFileW(search, &found));
-        FindClose(search);
-        qsort(client_resources, client_count, sizeof client_resources[0], client_compare);
-        const char *list = client_order;
-        char wanted[128];
-        while (ini_next(&list, wanted, sizeof wanted)) {
-                bool present = false;
-                for (size_t i = 0; i < client_count && !present; i++) {
-                        present = _stricmp(client_resources[i].folder, wanted) == 0;
-                }
-                if (!present && ini_listed(disable, wanted) < 0) {
-                        client_log(LOG_WARN, "resources.ini puts %s in the load order, but the resources folder has no folder of that name", wanted);
-                }
-        }
-}
-
 static void client_restart(const char *name)
 {
         wchar_t resources[520];
@@ -317,10 +242,7 @@ static void client_restart(const char *name)
                 client_log(LOG_WARN, "restart takes the name of a folder in resources, not %s", name);
                 return;
         }
-        Resource *resource = NULL;
-        for (size_t i = 0; i < client_count && !resource; i++) {
-                resource = _stricmp(client_resources[i].folder, name) == 0 ? &client_resources[i] : NULL;
-        }
+        Resource *resource = client_resource(name, strlen(name));
         bool known = resource != NULL;
         if (!known && client_count == sizeof client_resources / sizeof *client_resources) {
                 client_log(LOG_WARN, "%s can't be started: %zu resources are already loaded", name, client_count);
@@ -347,67 +269,6 @@ static void client_restart(const char *name)
         }
         resource->stamp = client_stamp(resource);
         resource->seen = resource->stamp;
-}
-
-static void client_watch_resources(void)
-{
-        char changed[24][128];
-        size_t count = 0;
-        for (size_t i = 0; i < client_count && count < 24; i++) {
-                Resource *resource = &client_resources[i];
-                u64 stamp = client_stamp(resource);
-                if (stamp != resource->stamp && stamp == resource->seen) {
-                        client_log(LOG_INFO, "%s changed on disk, so it is restarted", resource->folder);
-                        snprintf(changed[count++], sizeof *changed, "%s", resource->folder);
-                }
-                resource->seen = stamp;
-        }
-        wchar_t path[520];
-        _snwprintf(path, sizeof path / sizeof *path, L"%ls\\resources\\*", client_folder);
-        WIN32_FIND_DATAW found;
-        HANDLE search = FindFirstFileW(path, &found);
-        char fresh[16][128];
-        u64 fresh_seen[16];
-        u64 fresh_tried[16];
-        size_t fresh_count = 0;
-        while (search != INVALID_HANDLE_VALUE) {
-                char name[128];
-                bool folder = (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && found.cFileName[0] != L'.' && WideCharToMultiByte(CP_UTF8, 0, found.cFileName, -1, name, sizeof name, NULL, NULL);
-                if (folder && !client_resource(name, strlen(name)) && ini_listed(client_disable, name) < 0 && fresh_count < 16) {
-                        Resource probe = { 0 };
-                        _snwprintf(probe.root, sizeof probe.root / sizeof *probe.root, L"%ls\\resources\\%ls", client_folder, found.cFileName);
-                        u64 stamp = client_stamp(&probe);
-                        u64 before = 0;
-                        u64 tried = 0;
-                        for (size_t k = 0; k < client_fresh_count; k++) {
-                                if (_stricmp(client_fresh[k], name) == 0) {
-                                        before = client_fresh_seen[k];
-                                        tried = client_fresh_tried[k];
-                                }
-                        }
-                        if (stamp && stamp == before && stamp != tried && count < 24) {
-                                client_log(LOG_INFO, "%s appeared in the resources folder, so it is started", name);
-                                snprintf(changed[count++], sizeof *changed, "%s", name);
-                                tried = stamp;
-                        }
-                        if (stamp) {
-                                snprintf(fresh[fresh_count], sizeof *fresh, "%s", name);
-                                fresh_seen[fresh_count] = stamp;
-                                fresh_tried[fresh_count++] = tried;
-                        }
-                }
-                if (!FindNextFileW(search, &found)) {
-                        FindClose(search);
-                        search = INVALID_HANDLE_VALUE;
-                }
-        }
-        memcpy(client_fresh, fresh, sizeof fresh);
-        memcpy(client_fresh_seen, fresh_seen, sizeof fresh_seen);
-        memcpy(client_fresh_tried, fresh_tried, sizeof fresh_tried);
-        client_fresh_count = fresh_count;
-        for (size_t i = 0; i < count; i++) {
-                client_restart(changed[i]);
-        }
 }
 
 Resource *client_resource(const char *name, size_t size)
@@ -440,18 +301,22 @@ bool client_readable(uintptr_t at, size_t size)
         return at + size <= (uintptr_t)info.BaseAddress + info.RegionSize;
 }
 
-static bool client_shape_matches(const u8 *handler, uintptr_t base)
+static bool client_is_game(uintptr_t base)
 {
+        if (base <= 0x4504480 || !client_readable(base + 0x4504480, sizeof CLIENT_SHAPE)) {
+                return false;
+        }
+        const u8 *handler = (const u8 *)(base + 0x4504480);
         for (size_t at = 0x0E; at < sizeof CLIENT_SHAPE; at++) {
                 bool relative = false;
-                for (size_t k = 0; k < sizeof CLIENT_SHAPE_RELATIVE / sizeof CLIENT_SHAPE_RELATIVE[0]; k++) {
+                for (size_t k = 0; k < sizeof CLIENT_SHAPE_RELATIVE / sizeof *CLIENT_SHAPE_RELATIVE; k++) {
                         relative = relative || (at >= CLIENT_SHAPE_RELATIVE[k] && at < CLIENT_SHAPE_RELATIVE[k] + 4);
                 }
                 if (!relative && handler[at] != CLIENT_SHAPE[at]) {
                         return false;
                 }
         }
-        for (size_t k = 0; k < sizeof CLIENT_SHAPE_RELATIVE / sizeof CLIENT_SHAPE_RELATIVE[0]; k++) {
+        for (size_t k = 0; k < sizeof CLIENT_SHAPE_RELATIVE / sizeof *CLIENT_SHAPE_RELATIVE; k++) {
                 s32 relative;
                 memcpy(&relative, handler + CLIENT_SHAPE_RELATIVE[k], sizeof relative);
                 uintptr_t to = (uintptr_t)handler + CLIENT_SHAPE_RELATIVE[k] + 4 + (uintptr_t)(intptr_t)relative;
@@ -460,11 +325,6 @@ static bool client_shape_matches(const u8 *handler, uintptr_t base)
                 }
         }
         return true;
-}
-
-static bool client_is_game(uintptr_t base)
-{
-        return base > 0x4504480 && client_readable(base + 0x4504480, sizeof CLIENT_SHAPE) && client_shape_matches((const u8 *)(base + 0x4504480), base);
 }
 
 uintptr_t client_find_game(void)
@@ -495,43 +355,6 @@ uintptr_t client_find_game(void)
                 }
         }
         return 0;
-}
-
-static void client_frame(void)
-{
-        if (!client_loaded) {
-                client_loaded = true;
-                client_scan();
-                size_t loaded = 0;
-                for (size_t i = 0; i < client_count; i++) {
-                        loaded += module_load(&client_resources[i]);
-                }
-                client_log(LOG_INFO, "%zu of %zu resources loaded", loaded, client_count);
-                for (size_t i = 0; i < client_count; i++) {
-                        module_start(&client_resources[i]);
-                        client_resources[i].stamp = client_stamp(&client_resources[i]);
-                        client_resources[i].seen = client_resources[i].stamp;
-                }
-        }
-        if (GetTickCount64() - client_watched_at >= 1000) {
-                client_watched_at = GetTickCount64();
-                client_watch_resources();
-        }
-        char restarts[8][128];
-        AcquireSRWLockExclusive(&client_restart_lock);
-        size_t restart_count = client_restart_count;
-        memcpy(restarts, client_restarts, sizeof restarts);
-        client_restart_count = 0;
-        ReleaseSRWLockExclusive(&client_restart_lock);
-        for (size_t i = 0; i < restart_count; i++) {
-                client_restart(restarts[i]);
-        }
-        module_events_next_frame();
-        s64 now = (s64)GetTickCount64();
-        for (size_t i = 0; i < client_count; i++) {
-                client_resources[i].event_at = 0;
-                module_tick(&client_resources[i], now);
-        }
 }
 
 static void client_tick(void *context)
@@ -578,7 +401,143 @@ static void client_tick(void *context)
                 }
         }
         if (run) {
-                client_frame();
+                if (!client_loaded) {
+                        client_loaded = true;
+                        wchar_t resources[520];
+                        wchar_t path[520];
+                        char *text = NULL;
+                        size_t size = 0;
+                        _snwprintf(resources, sizeof resources / sizeof *resources, L"%ls\\resources", client_folder);
+                        _snwprintf(path, sizeof path / sizeof *path, L"%ls\\resources.ini", resources);
+                        if (client_read_file(path, 1u << 20, &text, &size)) {
+                                client_ini_find(text, "resources", "order", client_order, sizeof client_order);
+                                client_ini_find(text, "resources", "disable", client_disable, sizeof client_disable);
+                                free(text);
+                        }
+                        _snwprintf(path, sizeof path / sizeof *path, L"%ls\\*", resources);
+                        WIN32_FIND_DATAW found;
+                        HANDLE search = FindFirstFileW(path, &found);
+                        if (search == INVALID_HANDLE_VALUE) {
+                                client_log(LOG_INFO, "There is no resources folder next to the scripthook (%ls), so no resources are loaded", resources);
+                        }
+                        while (search != INVALID_HANDLE_VALUE) {
+                                bool folder = (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && found.cFileName[0] != L'.';
+                                if (folder && client_count == sizeof client_resources / sizeof *client_resources) {
+                                        client_log(LOG_WARN, "The resources folder has more than %zu resources, so the rest are not loaded", sizeof client_resources / sizeof *client_resources);
+                                        FindClose(search);
+                                        break;
+                                }
+                                Resource *resource = &client_resources[client_count];
+                                if (folder && client_read_resource(resource, resources, found.cFileName)) {
+                                        if (client_ini_listed(client_disable, resource->folder) >= 0) {
+                                                client_log(LOG_INFO, "%s is disabled in resources.ini, so it is not loaded", resource->folder);
+                                        } else {
+                                                client_count++;
+                                        }
+                                }
+                                if (!FindNextFileW(search, &found)) {
+                                        FindClose(search);
+                                        search = INVALID_HANDLE_VALUE;
+                                }
+                        }
+                        qsort(client_resources, client_count, sizeof client_resources[0], client_compare);
+                        const char *list = client_order;
+                        char wanted[128];
+                        while (client_ini_next(&list, wanted, sizeof wanted)) {
+                                bool present = false;
+                                for (size_t i = 0; i < client_count && !present; i++) {
+                                        present = _stricmp(client_resources[i].folder, wanted) == 0;
+                                }
+                                if (!present && client_ini_listed(client_disable, wanted) < 0) {
+                                        client_log(LOG_WARN, "resources.ini puts %s in the load order, but the resources folder has no folder of that name", wanted);
+                                }
+                        }
+                        size_t loaded = 0;
+                        for (size_t i = 0; i < client_count; i++) {
+                                loaded += module_load(&client_resources[i]);
+                        }
+                        client_log(LOG_INFO, "%zu of %zu resources loaded", loaded, client_count);
+                        for (size_t i = 0; i < client_count; i++) {
+                                module_start(&client_resources[i]);
+                                client_resources[i].stamp = client_stamp(&client_resources[i]);
+                                client_resources[i].seen = client_resources[i].stamp;
+                        }
+                }
+                if (GetTickCount64() - client_watched_at >= 1000) {
+                        client_watched_at = GetTickCount64();
+                        char changed[24][128];
+                        size_t count = 0;
+                        for (size_t i = 0; i < client_count && count < 24; i++) {
+                                Resource *resource = &client_resources[i];
+                                u64 stamp = client_stamp(resource);
+                                if (stamp != resource->stamp && stamp == resource->seen) {
+                                        client_log(LOG_INFO, "%s changed on disk, so it is restarted", resource->folder);
+                                        snprintf(changed[count++], sizeof *changed, "%s", resource->folder);
+                                }
+                                resource->seen = stamp;
+                        }
+                        wchar_t path[520];
+                        _snwprintf(path, sizeof path / sizeof *path, L"%ls\\resources\\*", client_folder);
+                        WIN32_FIND_DATAW found;
+                        HANDLE search = FindFirstFileW(path, &found);
+                        char fresh[16][128];
+                        u64 fresh_seen[16];
+                        u64 fresh_tried[16];
+                        size_t fresh_count = 0;
+                        while (search != INVALID_HANDLE_VALUE) {
+                                char name[128];
+                                bool folder = (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && found.cFileName[0] != L'.' && WideCharToMultiByte(CP_UTF8, 0, found.cFileName, -1, name, sizeof name, NULL, NULL);
+                                if (folder && !client_resource(name, strlen(name)) && client_ini_listed(client_disable, name) < 0 && fresh_count < 16) {
+                                        Resource probe = { 0 };
+                                        _snwprintf(probe.root, sizeof probe.root / sizeof *probe.root, L"%ls\\resources\\%ls", client_folder, found.cFileName);
+                                        u64 stamp = client_stamp(&probe);
+                                        u64 before = 0;
+                                        u64 tried = 0;
+                                        for (size_t k = 0; k < client_fresh_count; k++) {
+                                                if (_stricmp(client_fresh[k], name) == 0) {
+                                                        before = client_fresh_seen[k];
+                                                        tried = client_fresh_tried[k];
+                                                }
+                                        }
+                                        if (stamp && stamp == before && stamp != tried && count < 24) {
+                                                client_log(LOG_INFO, "%s appeared in the resources folder, so it is started", name);
+                                                snprintf(changed[count++], sizeof *changed, "%s", name);
+                                                tried = stamp;
+                                        }
+                                        if (stamp) {
+                                                snprintf(fresh[fresh_count], sizeof *fresh, "%s", name);
+                                                fresh_seen[fresh_count] = stamp;
+                                                fresh_tried[fresh_count++] = tried;
+                                        }
+                                }
+                                if (!FindNextFileW(search, &found)) {
+                                        FindClose(search);
+                                        search = INVALID_HANDLE_VALUE;
+                                }
+                        }
+                        memcpy(client_fresh, fresh, sizeof fresh);
+                        memcpy(client_fresh_seen, fresh_seen, sizeof fresh_seen);
+                        memcpy(client_fresh_tried, fresh_tried, sizeof fresh_tried);
+                        client_fresh_count = fresh_count;
+                        for (size_t i = 0; i < count; i++) {
+                                client_restart(changed[i]);
+                        }
+                }
+                char restarts[8][128];
+                AcquireSRWLockExclusive(&client_restart_lock);
+                size_t restart_count = client_restart_count;
+                memcpy(restarts, client_restarts, sizeof restarts);
+                client_restart_count = 0;
+                ReleaseSRWLockExclusive(&client_restart_lock);
+                for (size_t i = 0; i < restart_count; i++) {
+                        client_restart(restarts[i]);
+                }
+                module_events_next_frame();
+                s64 now = (s64)GetTickCount64();
+                for (size_t i = 0; i < client_count; i++) {
+                        client_resources[i].event_at = 0;
+                        module_tick(&client_resources[i], now);
+                }
         }
         ReleaseSRWLockExclusive(&client_tick_lock);
 }
@@ -609,152 +568,6 @@ u8 *client_page_near(const u8 *code)
         return page;
 }
 
-static const char *client_hook(uintptr_t base)
-{
-        u8 *handler = (u8 *)(base + 0x4504480);
-        if (((uintptr_t)handler + 0x18) % 8 != 0) {
-                return "PLAYER_PED_ID's lock call can't be changed in one write here";
-        }
-        u8 *page = client_page_near(handler);
-        if (!page) {
-                return "no memory near the game's code was free for the hook";
-        }
-        s64 to_page = (s64)(intptr_t)page - (s64)(intptr_t)(handler + 0x1F);
-        if (to_page != (s32)to_page) {
-                VirtualFree(page, 0, MEM_RELEASE);
-                return "the memory found is too far from PLAYER_PED_ID";
-        }
-        s32 lock_relative;
-        memcpy(&lock_relative, handler + 0x1B, sizeof lock_relative);
-        u64 lock = (u64)(uintptr_t)(handler + 0x1F + lock_relative);
-        u64 body = (u64)(uintptr_t)(page + 0x10);
-        u64 tick = (u64)(uintptr_t)client_tick;
-        static const u8 entry[] = { 0xFF, 0x25, 0xFA, 0x00, 0x00, 0x00 };
-        static const u8 stub[] = { 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0x4C, 0x24, 0x20, 0x48, 0x89, 0xF1, 0xFF, 0x15, 0xE6, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x4C, 0x24, 0x20, 0x48, 0x83, 0xC4, 0x28, 0xFF, 0x25, 0xDF, 0x00, 0x00, 0x00 };
-        static const u8 unwind_stub[] = { 1, 4, 1, 0, 4, 0x42, 0, 0 };
-        static const u8 unwind_copy[] = { 1, 7, 4, 0, 7, 0x52, 3, 0x30, 2, 0x70, 1, 0x60 };
-        memcpy(page, entry, sizeof entry);
-        memcpy(page + 0x10, stub, sizeof stub);
-        page[0x38] = 0xC3;
-        u8 *copy = page + 0x40;
-        memcpy(copy, CLIENT_SHAPE, 0x0E);
-        memcpy(copy + 0x0E, handler + 0x0E, sizeof CLIENT_SHAPE - 0x0E);
-        for (size_t k = 0; k < sizeof CLIENT_SHAPE_RELATIVE / sizeof CLIENT_SHAPE_RELATIVE[0]; k++) {
-                size_t at = CLIENT_SHAPE_RELATIVE[k];
-                s32 relative;
-                memcpy(&relative, handler + at, sizeof relative);
-                s64 moved = (s64)(intptr_t)(handler + at + 4 + relative) - (s64)(intptr_t)(copy + at + 4);
-                if (moved != (s32)moved) {
-                        VirtualFree(page, 0, MEM_RELEASE);
-                        return "the memory found is too far from the game's code";
-                }
-                s32 near_copy = (s32)moved;
-                memcpy(copy + at, &near_copy, sizeof near_copy);
-        }
-        memcpy(page + 0x100, &body, 8);
-        memcpy(page + 0x108, &tick, 8);
-        memcpy(page + 0x110, &lock, 8);
-        memcpy(page + 0x120, unwind_stub, sizeof unwind_stub);
-        memcpy(page + 0x130, unwind_copy, sizeof unwind_copy);
-        RUNTIME_FUNCTION *functions = (RUNTIME_FUNCTION *)(page + 0x140);
-        functions[0] = (RUNTIME_FUNCTION){ .BeginAddress = 0x10, .EndAddress = 0x10 + sizeof stub, .UnwindData = 0x120 };
-        functions[1] = (RUNTIME_FUNCTION){ .BeginAddress = 0x40, .EndAddress = 0x40 + sizeof CLIENT_SHAPE, .UnwindData = 0x130 };
-        RtlAddFunctionTable(functions, 2, (DWORD64)(uintptr_t)page);
-        FlushInstructionCache(GetCurrentProcess(), page, 0x1000);
-        natives_redirect(0x6471F11FF69D8A77ull, (uintptr_t)copy);
-        s32 call = (s32)to_page;
-        u64 patched;
-        memcpy(&patched, handler + 0x18, sizeof patched);
-        memcpy((u8 *)&patched + 3, &call, sizeof call);
-        return client_write(handler + 0x18, patched) ? NULL : "PLAYER_PED_ID's code couldn't be made writable";
-}
-
-static const char *client_hook_timer(uintptr_t base)
-{
-        u8 *handler = (u8 *)(base + 0x3E85810);
-        static const u8 prologue[] = { 0x56, 0x48, 0x83, 0xEC, 0x20, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x14, 0xE8 };
-        bool chained = handler[0] == 0xE9;
-        if (!chained && memcmp(handler, prologue, sizeof prologue) != 0) {
-                return "GET_GAME_TIMER's handler isn't the code this scripthook knows (another game version, or another program changed it)";
-        }
-        s32 next_relative;
-        memcpy(&next_relative, handler + 1, sizeof next_relative);
-        u8 *resume = chained ? handler + 5 + next_relative : handler + 5;
-        u8 *page = client_page_near(handler);
-        if (!page) {
-                return "no memory near the game's code was free for the hook";
-        }
-        s64 to_page = (s64)(intptr_t)page - (s64)(intptr_t)(handler + 5);
-        if (to_page != (s32)to_page) {
-                VirtualFree(page, 0, MEM_RELEASE);
-                return "the memory found is too far from GET_GAME_TIMER";
-        }
-        static const u8 enter[] = { 0x51, 0x48, 0x83, 0xEC, 0x20, 0xFF, 0x15, 0x35, 0x00, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x20, 0x59 };
-        static const u8 unwind[] = { 1, 5, 2, 0, 5, 0x32, 1, 0x10 };
-        static const u8 jump[] = { 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00 };
-        u64 tick = (u64)(uintptr_t)client_tick;
-        u64 back = (u64)(uintptr_t)resume;
-        memcpy(page, enter, sizeof enter);
-        size_t at = sizeof enter;
-        if (!chained) {
-                memcpy(page + at, prologue, 5);
-                at += 5;
-        }
-        memcpy(page + at, jump, sizeof jump);
-        memcpy(page + at + sizeof jump, &back, 8);
-        memcpy(page + 0x40, &tick, 8);
-        memcpy(page + 0x80, unwind, sizeof unwind);
-        RUNTIME_FUNCTION *functions = (RUNTIME_FUNCTION *)(page + 0xA0);
-        functions[0] = (RUNTIME_FUNCTION){ .BeginAddress = 0, .EndAddress = sizeof enter, .UnwindData = 0x80 };
-        RtlAddFunctionTable(functions, 1, (DWORD64)(uintptr_t)page);
-        FlushInstructionCache(GetCurrentProcess(), page, 0x1000);
-        natives_redirect(0x582C0998B0981713ull, (uintptr_t)(page + sizeof enter));
-        u64 patched;
-        memcpy(&patched, handler, sizeof patched);
-        s32 call = (s32)to_page;
-        ((u8 *)&patched)[0] = 0xE9;
-        memcpy((u8 *)&patched + 1, &call, sizeof call);
-        bool written = false;
-        bool writable = true;
-        for (int tries = 0; tries < 100 && !written; tries++) {
-                HANDLE threads[4096];
-                size_t count = 0;
-                HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-                THREADENTRY32 entry = { .dwSize = sizeof entry };
-                for (bool more = snapshot != INVALID_HANDLE_VALUE && Thread32First(snapshot, &entry); more; more = Thread32Next(snapshot, &entry)) {
-                        if (entry.th32OwnerProcessID != GetCurrentProcessId() || entry.th32ThreadID == GetCurrentThreadId() || count == sizeof threads / sizeof *threads) {
-                                continue;
-                        }
-                        HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, entry.th32ThreadID);
-                        if (thread && SuspendThread(thread) != (DWORD)-1) {
-                                threads[count++] = thread;
-                        } else if (thread) {
-                                CloseHandle(thread);
-                        }
-                }
-                bool inside = false;
-                for (size_t k = 0; k < count && !inside; k++) {
-                        CONTEXT context = { .ContextFlags = CONTEXT_CONTROL };
-                        inside = GetThreadContext(threads[k], &context) && context.Rip > (DWORD64)(uintptr_t)handler && context.Rip < (DWORD64)(uintptr_t)(handler + 5);
-                }
-                if (!inside) {
-                        writable = client_write(handler, patched);
-                        written = true;
-                }
-                for (size_t k = 0; k < count; k++) {
-                        ResumeThread(threads[k]);
-                        CloseHandle(threads[k]);
-                }
-                if (snapshot != INVALID_HANDLE_VALUE) {
-                        CloseHandle(snapshot);
-                }
-                if (!written) {
-                        Sleep(1);
-                }
-        }
-        return !writable ? "GET_GAME_TIMER's code couldn't be made writable" : written ? NULL : "a game thread kept running GET_GAME_TIMER's first instructions";
-}
-
 static DWORD WINAPI client_watch(void *unused)
 {
         (void)unused;
@@ -782,7 +595,7 @@ static DWORD WINAPI client_watch(void *unused)
         __try {
                 u64 began = GetTickCount64();
                 u64 found = 0;
-                const char *why = "the game's native table wasn't found";
+                const char *why = "the game native table wasn't found";
                 while (GetTickCount64() - began < 600000) {
                         uintptr_t base = client_find_game();
                         if (!base) {
@@ -791,17 +604,161 @@ static DWORD WINAPI client_watch(void *unused)
                         }
                         if (!found) {
                                 found = GetTickCount64();
-                                client_log_open();
+                                wchar_t log[520];
+                                wchar_t previous[520];
+                                _snwprintf(log, sizeof log / sizeof *log, L"%ls\\scripthook.log", client_folder);
+                                _snwprintf(previous, sizeof previous / sizeof *previous, L"%ls\\scripthook.previous.log", client_folder);
+                                MoveFileExW(log, previous, MOVEFILE_REPLACE_EXISTING);
+                                AcquireSRWLockExclusive(&client_log_lock);
+                                client_log_file = CreateFileW(log, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                                DWORD wrote = 0;
+                                if (client_log_file != INVALID_HANDLE_VALUE && client_pending_size) {
+                                        WriteFile(client_log_file, client_pending, (DWORD)client_pending_size, &wrote, NULL);
+                                }
+                                client_pending_size = 0;
+                                ReleaseSRWLockExclusive(&client_log_lock);
                                 client_log(LOG_INFO, "Found game image (0x%llx)", (u64)base);
                         }
                         if (natives_install(base)) {
-                                why = client_hook(base);
+                                u8 *handler = (u8 *)(base + 0x4504480);
+                                static const u8 entry[] = { 0xFF, 0x25, 0xFA, 0x00, 0x00, 0x00 };
+                                static const u8 stub[] = { 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0x4C, 0x24, 0x20, 0x48, 0x89, 0xF1, 0xFF, 0x15, 0xE6, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x4C, 0x24, 0x20, 0x48, 0x83, 0xC4, 0x28, 0xFF, 0x25, 0xDF, 0x00, 0x00, 0x00 };
+                                static const u8 unwind_stub[] = { 1, 4, 1, 0, 4, 0x42, 0, 0 };
+                                static const u8 unwind_copy[] = { 1, 7, 4, 0, 7, 0x52, 3, 0x30, 2, 0x70, 1, 0x60 };
+                                bool aligned = ((uintptr_t)handler + 0x18) % 8 == 0;
+                                u8 *page = aligned ? client_page_near(handler) : NULL;
+                                u8 *copy = page ? page + 0x40 : NULL;
+                                s64 to_page = page ? (s64)(intptr_t)page - (s64)(intptr_t)(handler + 0x1F) : 0;
+                                why = !aligned ? "PLAYER_PED_ID's lock call can't be changed in one write here" : !page ? "no memory near the game code was free for the hook" : to_page != (s32)to_page ? "the memory found is too far from PLAYER_PED_ID" : NULL;
+                                if (!why) {
+                                        memcpy(page, entry, sizeof entry);
+                                        memcpy(page + 0x10, stub, sizeof stub);
+                                        page[0x38] = 0xC3;
+                                        memcpy(copy, CLIENT_SHAPE, 0x0E);
+                                        memcpy(copy + 0x0E, handler + 0x0E, sizeof CLIENT_SHAPE - 0x0E);
+                                }
+                                for (size_t k = 0; !why && k < sizeof CLIENT_SHAPE_RELATIVE / sizeof *CLIENT_SHAPE_RELATIVE; k++) {
+                                        size_t at = CLIENT_SHAPE_RELATIVE[k];
+                                        s32 relative;
+                                        memcpy(&relative, handler + at, sizeof relative);
+                                        s64 moved = (s64)(intptr_t)(handler + at + 4 + relative) - (s64)(intptr_t)(copy + at + 4);
+                                        if (moved != (s32)moved) {
+                                                why = "the memory found is too far from the game code";
+                                        } else {
+                                                s32 near_copy = (s32)moved;
+                                                memcpy(copy + at, &near_copy, sizeof near_copy);
+                                        }
+                                }
+                                if (why && page) {
+                                        VirtualFree(page, 0, MEM_RELEASE);
+                                }
+                                if (!why) {
+                                        s32 lock_relative;
+                                        memcpy(&lock_relative, handler + 0x1B, sizeof lock_relative);
+                                        u64 lock = (u64)(uintptr_t)(handler + 0x1F + lock_relative);
+                                        u64 body = (u64)(uintptr_t)(page + 0x10);
+                                        u64 tick = (u64)(uintptr_t)client_tick;
+                                        memcpy(page + 0x100, &body, 8);
+                                        memcpy(page + 0x108, &tick, 8);
+                                        memcpy(page + 0x110, &lock, 8);
+                                        memcpy(page + 0x120, unwind_stub, sizeof unwind_stub);
+                                        memcpy(page + 0x130, unwind_copy, sizeof unwind_copy);
+                                        RUNTIME_FUNCTION *functions = (RUNTIME_FUNCTION *)(page + 0x140);
+                                        functions[0] = (RUNTIME_FUNCTION){ .BeginAddress = 0x10, .EndAddress = 0x10 + sizeof stub, .UnwindData = 0x120 };
+                                        functions[1] = (RUNTIME_FUNCTION){ .BeginAddress = 0x40, .EndAddress = 0x40 + sizeof CLIENT_SHAPE, .UnwindData = 0x130 };
+                                        RtlAddFunctionTable(functions, 2, (DWORD64)(uintptr_t)page);
+                                        FlushInstructionCache(GetCurrentProcess(), page, 0x1000);
+                                        natives_redirect(0x6471F11FF69D8A77ull, (uintptr_t)copy);
+                                        s32 call = (s32)to_page;
+                                        u64 patched;
+                                        memcpy(&patched, handler + 0x18, sizeof patched);
+                                        memcpy((u8 *)&patched + 3, &call, sizeof call);
+                                        why = client_write(handler + 0x18, patched) ? NULL : "PLAYER_PED_ID's code couldn't be made writable";
+                                }
                                 if (!why) {
                                         client_log(LOG_INFO, "Found %zu natives", natives_found());
                                         overlay_install();
                                         Sleep(20000);
                                         if (!client_loaded) {
-                                                const char *timer = client_hook_timer(base);
+                                                u8 *timer_handler = (u8 *)(base + 0x3E85810);
+                                                static const u8 prologue[] = { 0x56, 0x48, 0x83, 0xEC, 0x20, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x14, 0xE8 };
+                                                static const u8 enter[] = { 0x51, 0x48, 0x83, 0xEC, 0x20, 0xFF, 0x15, 0x35, 0x00, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x20, 0x59 };
+                                                static const u8 unwind[] = { 1, 5, 2, 0, 5, 0x32, 1, 0x10 };
+                                                static const u8 jump[] = { 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00 };
+                                                bool chained = timer_handler[0] == 0xE9;
+                                                bool known = chained || memcmp(timer_handler, prologue, sizeof prologue) == 0;
+                                                s32 next_relative;
+                                                memcpy(&next_relative, timer_handler + 1, sizeof next_relative);
+                                                u8 *resume = chained ? timer_handler + 5 + next_relative : timer_handler + 5;
+                                                u8 *timer_page = known ? client_page_near(timer_handler) : NULL;
+                                                s64 to_timer = timer_page ? (s64)(intptr_t)timer_page - (s64)(intptr_t)(timer_handler + 5) : 0;
+                                                const char *timer = !known ? "GET_GAME_TIMER's handler isn't the code this scripthook knows (another game version, or another program changed it)" : !timer_page ? "no memory near the game code was free for the hook" : to_timer != (s32)to_timer ? "the memory found is too far from GET_GAME_TIMER" : NULL;
+                                                if (timer && timer_page) {
+                                                        VirtualFree(timer_page, 0, MEM_RELEASE);
+                                                }
+                                                if (!timer) {
+                                                        u64 tick = (u64)(uintptr_t)client_tick;
+                                                        u64 back = (u64)(uintptr_t)resume;
+                                                        memcpy(timer_page, enter, sizeof enter);
+                                                        size_t at = sizeof enter;
+                                                        if (!chained) {
+                                                                memcpy(timer_page + at, prologue, 5);
+                                                                at += 5;
+                                                        }
+                                                        memcpy(timer_page + at, jump, sizeof jump);
+                                                        memcpy(timer_page + at + sizeof jump, &back, 8);
+                                                        memcpy(timer_page + 0x40, &tick, 8);
+                                                        memcpy(timer_page + 0x80, unwind, sizeof unwind);
+                                                        RUNTIME_FUNCTION *functions = (RUNTIME_FUNCTION *)(timer_page + 0xA0);
+                                                        functions[0] = (RUNTIME_FUNCTION){ .BeginAddress = 0, .EndAddress = sizeof enter, .UnwindData = 0x80 };
+                                                        RtlAddFunctionTable(functions, 1, (DWORD64)(uintptr_t)timer_page);
+                                                        FlushInstructionCache(GetCurrentProcess(), timer_page, 0x1000);
+                                                        natives_redirect(0x582C0998B0981713ull, (uintptr_t)(timer_page + sizeof enter));
+                                                        u64 patched;
+                                                        memcpy(&patched, timer_handler, sizeof patched);
+                                                        s32 call = (s32)to_timer;
+                                                        ((u8 *)&patched)[0] = 0xE9;
+                                                        memcpy((u8 *)&patched + 1, &call, sizeof call);
+                                                        bool written = false;
+                                                        bool writable = true;
+                                                        for (int tries = 0; tries < 100 && !written; tries++) {
+                                                                HANDLE threads[4096];
+                                                                size_t count = 0;
+                                                                HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+                                                                THREADENTRY32 entry = { .dwSize = sizeof entry };
+                                                                for (bool more = snapshot != INVALID_HANDLE_VALUE && Thread32First(snapshot, &entry); more; more = Thread32Next(snapshot, &entry)) {
+                                                                        if (entry.th32OwnerProcessID != GetCurrentProcessId() || entry.th32ThreadID == GetCurrentThreadId() || count == sizeof threads / sizeof *threads) {
+                                                                                continue;
+                                                                        }
+                                                                        HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, entry.th32ThreadID);
+                                                                        if (thread && SuspendThread(thread) != (DWORD)-1) {
+                                                                                threads[count++] = thread;
+                                                                        } else if (thread) {
+                                                                                CloseHandle(thread);
+                                                                        }
+                                                                }
+                                                                bool inside = false;
+                                                                for (size_t k = 0; k < count && !inside; k++) {
+                                                                        CONTEXT context = { .ContextFlags = CONTEXT_CONTROL };
+                                                                        inside = GetThreadContext(threads[k], &context) && context.Rip > (DWORD64)(uintptr_t)timer_handler && context.Rip < (DWORD64)(uintptr_t)(timer_handler + 5);
+                                                                }
+                                                                if (!inside) {
+                                                                        writable = client_write(timer_handler, patched);
+                                                                        written = true;
+                                                                }
+                                                                for (size_t k = 0; k < count; k++) {
+                                                                        ResumeThread(threads[k]);
+                                                                        CloseHandle(threads[k]);
+                                                                }
+                                                                if (snapshot != INVALID_HANDLE_VALUE) {
+                                                                        CloseHandle(snapshot);
+                                                                }
+                                                                if (!written) {
+                                                                        Sleep(1);
+                                                                }
+                                                        }
+                                                        timer = !writable ? "GET_GAME_TIMER's code couldn't be made writable" : written ? NULL : "a game thread kept running GET_GAME_TIMER's first instructions";
+                                                }
                                                 if (timer) {
                                                         client_log(LOG_WARN, "Hook failed: %s", timer);
                                                 } else {

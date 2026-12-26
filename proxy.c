@@ -12,12 +12,12 @@
 #define PROXY_SLOT(group, name) ".globl scripthook_" #group "_" #name "\nscripthook_" #group "_" #name ":\n\t.quad 0\n"
 #define PROXY_EXPORT(group, name) " -export:" #name
 #define PROXY_DECLARE(group, name) extern void *scripthook_##group##_##name;
-#define PROXY_FORWARD(group, name) { #name, &scripthook_##group##_##name },
+#define PROXY_FORWARD(group, name) { L"" #group ".dll", #name, &scripthook_##group##_##name },
 #define PROXY_ORDINAL_STUB(group, ordinal) ".globl " #group "_" #ordinal "\n" #group "_" #ordinal ":\n\tjmp *scripthook_" #group "_" #ordinal "(%rip)\n"
 #define PROXY_ORDINAL_SLOT(group, ordinal) ".globl scripthook_" #group "_" #ordinal "\nscripthook_" #group "_" #ordinal ":\n\t.quad 0\n"
 #define PROXY_ORDINAL_EXPORT(group, ordinal) " -export:" #group "_" #ordinal ",@" #ordinal ",NONAME"
 #define PROXY_ORDINAL_DECLARE(group, ordinal) extern void *scripthook_##group##_##ordinal;
-#define PROXY_ORDINAL_FORWARD(group, ordinal) { (const char *)(uintptr_t)ordinal, &scripthook_##group##_##ordinal },
+#define PROXY_ORDINAL_FORWARD(group, ordinal) { L"" #group ".dll", (const char *)(uintptr_t)ordinal, &scripthook_##group##_##ordinal },
 
 __asm__(".text\n" PROXY_EXPORTS(PROXY_STUB) XINPUT1_4_ORDINALS(PROXY_ORDINAL_STUB) ".data\n.balign 8\n" PROXY_EXPORTS(PROXY_SLOT) XINPUT1_4_ORDINALS(PROXY_ORDINAL_SLOT) ".section .drectve\n.ascii \"" PROXY_EXPORTS(PROXY_EXPORT) XINPUT1_4_ORDINALS(PROXY_ORDINAL_EXPORT) "\"\n.text\n");
 
@@ -25,41 +25,35 @@ PROXY_EXPORTS(PROXY_DECLARE)
 XINPUT1_4_ORDINALS(PROXY_ORDINAL_DECLARE)
 
 typedef struct ProxyForward {
+        const wchar_t *dll;
         const char *name;
         void **slot;
 } ProxyForward;
 
-typedef struct Proxy {
-        const wchar_t *name;
-        const ProxyForward *exports;
-        size_t count;
-} Proxy;
-
-static const ProxyForward PROXY_WINMM[] = { WINMM_EXPORTS(PROXY_FORWARD) };
-static const ProxyForward PROXY_VERSION[] = { VERSION_EXPORTS(PROXY_FORWARD) };
-static const ProxyForward PROXY_DINPUT8[] = { DINPUT8_EXPORTS(PROXY_FORWARD) };
-static const ProxyForward PROXY_XINPUT1_4[] = { XINPUT1_4_EXPORTS(PROXY_FORWARD) XINPUT1_4_ORDINALS(PROXY_ORDINAL_FORWARD) };
-static const Proxy PROXIES[] = { { L"winmm.dll", PROXY_WINMM, sizeof PROXY_WINMM / sizeof PROXY_WINMM[0] }, { L"version.dll", PROXY_VERSION, sizeof PROXY_VERSION / sizeof PROXY_VERSION[0] }, { L"dinput8.dll", PROXY_DINPUT8, sizeof PROXY_DINPUT8 / sizeof PROXY_DINPUT8[0] }, { L"xinput1_4.dll", PROXY_XINPUT1_4, sizeof PROXY_XINPUT1_4 / sizeof PROXY_XINPUT1_4[0] } };
+static const ProxyForward PROXIES[] = { PROXY_EXPORTS(PROXY_FORWARD) XINPUT1_4_ORDINALS(PROXY_ORDINAL_FORWARD) };
 
 const wchar_t *proxy_attach(const wchar_t *module)
 {
         const wchar_t *file = wcsrchr(module, L'\\');
         file = file ? file + 1 : module;
-        for (size_t i = 0; i < sizeof PROXIES / sizeof PROXIES[0]; i++) {
-                if (_wcsicmp(file, PROXIES[i].name) != 0) {
-                        continue;
-                }
-                wchar_t system[520];
-                wchar_t path[520];
-                UINT length = GetSystemDirectoryW(system, sizeof system / sizeof *system);
-                _snwprintf(path, sizeof path / sizeof *path, L"%ls\\%ls", length ? system : L"C:\\Windows\\System32", PROXIES[i].name);
-                HMODULE real = LoadLibraryW(path);
-                bool complete = real != NULL;
-                for (size_t k = 0; complete && k < PROXIES[i].count; k++) {
-                        *PROXIES[i].exports[k].slot = (void *)GetProcAddress(real, PROXIES[i].exports[k].name);
-                        complete = *PROXIES[i].exports[k].slot != NULL;
-                }
-                return complete ? PROXIES[i].name : NULL;
+        const wchar_t *dll = NULL;
+        for (size_t i = 0; i < sizeof PROXIES / sizeof *PROXIES && !dll; i++) {
+                dll = _wcsicmp(file, PROXIES[i].dll) == 0 ? PROXIES[i].dll : NULL;
         }
-        return L"";
+        if (!dll) {
+                return L"";
+        }
+        wchar_t system[520];
+        wchar_t path[520];
+        UINT length = GetSystemDirectoryW(system, sizeof system / sizeof *system);
+        _snwprintf(path, sizeof path / sizeof *path, L"%ls\\%ls", length ? system : L"C:\\Windows\\System32", dll);
+        HMODULE real = LoadLibraryW(path);
+        bool complete = real != NULL;
+        for (size_t i = 0; complete && i < sizeof PROXIES / sizeof *PROXIES; i++) {
+                if (_wcsicmp(PROXIES[i].dll, dll) == 0) {
+                        *PROXIES[i].slot = (void *)GetProcAddress(real, PROXIES[i].name);
+                        complete = *PROXIES[i].slot != NULL;
+                }
+        }
+        return complete ? dll : NULL;
 }

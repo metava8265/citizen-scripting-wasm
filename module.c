@@ -23,20 +23,6 @@ static DWORD WINAPI module_epoch(void *engine)
         }
 }
 
-static wasm_engine_t *module_engine_get(void)
-{
-        if (!module_engine) {
-                wasm_config_t *config = wasm_config_new();
-                wasmtime_config_epoch_interruption_set(config, true);
-                module_engine = wasm_engine_new_with_config(config);
-                HANDLE thread = CreateThread(NULL, 0, module_epoch, module_engine, 0, NULL);
-                if (thread) {
-                        CloseHandle(thread);
-                }
-        }
-        return module_engine;
-}
-
 static void module_report(Resource *resource, const char *what, wasmtime_error_t *error, wasm_trap_t *trap)
 {
         wasm_byte_vec_t message = { 0 };
@@ -155,7 +141,7 @@ static wasm_trap_t *module_text(void *env, wasmtime_caller_t *caller, const wasm
         u32 length = (u32)args[2].of.i32;
         const char *text = module_text_at(env, caller, (u32)args[1].of.i32, length);
         if (!text || index >= 32) {
-                return module_trap("a native's text was given outside the module's memory");
+                return module_trap("a native's text was given outside the module's memory, or for an argument past 32");
         }
         if (module_text_count == sizeof module_text_args / sizeof *module_text_args || length >= sizeof *module_texts) {
                 return module_trap("a native call was given more text than it takes (8 texts of up to 1023 bytes)");
@@ -175,7 +161,7 @@ static bool module_call(Resource *resource, const wasmtime_func_t *function, con
         if (error || trap) {
                 module_report(resource, what, error, trap);
                 resource->faulted = true;
-                client_log(LOG_ERROR, "%s is stopped until the game restarts", resource->folder);
+                client_log(LOG_ERROR, "%s is stopped until it is restarted", resource->folder);
                 return false;
         }
         return true;
@@ -287,19 +273,6 @@ static wasm_trap_t *module_next_event(void *env, wasmtime_caller_t *caller, cons
         return NULL;
 }
 
-static char *module_text_value(const char *text, u32 *size)
-{
-        u32 length = (u32)strlen(text);
-        *size = length + 2;
-        char *packed = malloc(*size);
-        if (packed) {
-                packed[0] = (char)0xD9;
-                packed[1] = (char)length;
-                memcpy(packed + 2, text, length);
-        }
-        return packed;
-}
-
 static wasm_trap_t *module_export_call(void *env, wasmtime_caller_t *caller, const wasmtime_val_t *args, size_t count, wasmtime_val_t *results, size_t result_count)
 {
         (void)count;
@@ -312,7 +285,7 @@ static wasm_trap_t *module_export_call(void *env, wasmtime_caller_t *caller, con
         const char *name = module_text_at(resource, caller, (u32)args[2].of.i32, name_size);
         const char *data = module_text_at(resource, caller, (u32)args[4].of.i32, data_size);
         if (!target || !name || !data) {
-                return module_trap("callExport was given its resource, name or arguments outside the module's memory");
+                return module_trap("export_call was given its resource, name or arguments outside the module's memory");
         }
         free(resource->answer);
         resource->answer = NULL;
@@ -340,7 +313,14 @@ static wasm_trap_t *module_export_call(void *env, wasmtime_caller_t *caller, con
                 }
         }
         if (refused) {
-                resource->answer = module_text_value(refused, &resource->answer_size);
+                u32 length = (u32)strlen(refused);
+                resource->answer = malloc(length + 2);
+                resource->answer_size = resource->answer ? length + 2 : 0;
+                if (resource->answer) {
+                        resource->answer[0] = (char)0xD9;
+                        resource->answer[1] = (char)length;
+                        memcpy(resource->answer + 2, refused, length);
+                }
         }
         results[0].kind = WASMTIME_I32;
         results[0].of.i32 = status;
@@ -439,40 +419,6 @@ static wasm_trap_t *module_invoke(void *env, wasmtime_caller_t *caller, const wa
         return NULL;
 }
 
-static const ModuleImport MODULE_IMPORTS[] = {
-        { "log", module_log, 3, { WASM_I32, WASM_I32, WASM_I32 }, 0, WASM_I32 },
-        { "now", module_now, 0, { 0 }, 1, WASM_I64 },
-        { "native", module_invoke, 6, { WASM_I64, WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32 }, 1, WASM_I32 },
-        { "native_text", module_text, 3, { WASM_I32, WASM_I32, WASM_I32 }, 0, WASM_I32 },
-        { "notify", module_notify, 2, { WASM_I32, WASM_I32 }, 0, WASM_I32 },
-        { "keep", module_keep, 2, { WASM_I32, WASM_I64 }, 0, WASM_I32 },
-        { "kept", module_kept, 1, { WASM_I32 }, 1, WASM_I64 },
-        { "emit", module_emit, 6, { WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32 }, 1, WASM_I32 },
-        { "next_event", module_next_event, 2, { WASM_I32, WASM_I32 }, 1, WASM_I32 },
-        { "export_call", module_export_call, 6, { WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32 }, 1, WASM_I32 },
-        { "export_args", module_export_args, 2, { WASM_I32, WASM_I32 }, 1, WASM_I32 },
-        { "export_return", module_export_return, 3, { WASM_I32, WASM_I32, WASM_I32 }, 0, WASM_I32 },
-        { "export_result", module_export_result, 2, { WASM_I32, WASM_I32 }, 1, WASM_I32 },
-};
-
-static wasm_functype_t *module_type(const ModuleImport *import)
-{
-        wasm_valtype_t *param[6];
-        for (size_t i = 0; i < import->params; i++) {
-                param[i] = wasm_valtype_new(import->param[i]);
-        }
-        wasm_valtype_vec_t params;
-        wasm_valtype_vec_t results;
-        wasm_valtype_vec_new(&params, import->params, param);
-        if (import->results) {
-                wasm_valtype_t *result = wasm_valtype_new(import->result);
-                wasm_valtype_vec_new(&results, 1, &result);
-        } else {
-                wasm_valtype_vec_new_empty(&results);
-        }
-        return wasm_functype_new(&params, &results);
-}
-
 static bool module_export(Resource *resource, const char *name, wasmtime_func_t *out)
 {
         wasmtime_extern_t item;
@@ -499,24 +445,63 @@ bool module_load(Resource *resource)
                 client_log(LOG_ERROR, "%s's %s couldn't be read (missing, or over 64 MB)", resource->folder, resource->entry);
                 return false;
         }
-        wasmtime_error_t *error = wasmtime_module_new(module_engine_get(), (const u8 *)bytes, size, &resource->module);
+        if (!module_engine) {
+                wasm_config_t *config = wasm_config_new();
+                wasmtime_config_epoch_interruption_set(config, true);
+                module_engine = wasm_engine_new_with_config(config);
+                HANDLE thread = CreateThread(NULL, 0, module_epoch, module_engine, 0, NULL);
+                if (thread) {
+                        CloseHandle(thread);
+                }
+        }
+        wasmtime_error_t *error = wasmtime_module_new(module_engine, (const u8 *)bytes, size, &resource->module);
         free(bytes);
         if (error) {
                 module_report(resource, resource->entry, error, NULL);
                 return false;
         }
-        static wasm_functype_t *types[sizeof MODULE_IMPORTS / sizeof MODULE_IMPORTS[0]];
-        resource->store = wasmtime_store_new(module_engine_get(), NULL, NULL);
+        static const ModuleImport imports[] = {
+                { "log", module_log, 3, { WASM_I32, WASM_I32, WASM_I32 }, 0, WASM_I32 },
+                { "now", module_now, 0, { 0 }, 1, WASM_I64 },
+                { "native", module_invoke, 6, { WASM_I64, WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32 }, 1, WASM_I32 },
+                { "native_text", module_text, 3, { WASM_I32, WASM_I32, WASM_I32 }, 0, WASM_I32 },
+                { "notify", module_notify, 2, { WASM_I32, WASM_I32 }, 0, WASM_I32 },
+                { "keep", module_keep, 2, { WASM_I32, WASM_I64 }, 0, WASM_I32 },
+                { "kept", module_kept, 1, { WASM_I32 }, 1, WASM_I64 },
+                { "emit", module_emit, 6, { WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32 }, 1, WASM_I32 },
+                { "next_event", module_next_event, 2, { WASM_I32, WASM_I32 }, 1, WASM_I32 },
+                { "export_call", module_export_call, 6, { WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32 }, 1, WASM_I32 },
+                { "export_args", module_export_args, 2, { WASM_I32, WASM_I32 }, 1, WASM_I32 },
+                { "export_return", module_export_return, 3, { WASM_I32, WASM_I32, WASM_I32 }, 0, WASM_I32 },
+                { "export_result", module_export_result, 2, { WASM_I32, WASM_I32 }, 1, WASM_I32 },
+        };
+        static wasm_functype_t *types[sizeof imports / sizeof *imports];
+        resource->store = wasmtime_store_new(module_engine, NULL, NULL);
         wasmtime_context_t *context = wasmtime_store_context(resource->store);
         wasmtime_context_set_epoch_deadline(context, 50);
-        resource->linker = wasmtime_linker_new(module_engine_get());
+        resource->linker = wasmtime_linker_new(module_engine);
         error = wasmtime_linker_define_wasi(resource->linker);
         error = error ? error : wasmtime_context_set_wasi(context, wasi_config_new());
-        for (size_t i = 0; i < sizeof MODULE_IMPORTS / sizeof MODULE_IMPORTS[0] && !error; i++) {
-                types[i] = types[i] ? types[i] : module_type(&MODULE_IMPORTS[i]);
+        for (size_t i = 0; i < sizeof imports / sizeof *imports && !error; i++) {
+                if (!types[i]) {
+                        wasm_valtype_t *param[6];
+                        for (size_t k = 0; k < imports[i].params; k++) {
+                                param[k] = wasm_valtype_new(imports[i].param[k]);
+                        }
+                        wasm_valtype_vec_t params;
+                        wasm_valtype_vec_t results;
+                        wasm_valtype_vec_new(&params, imports[i].params, param);
+                        if (imports[i].results) {
+                                wasm_valtype_t *result = wasm_valtype_new(imports[i].result);
+                                wasm_valtype_vec_new(&results, 1, &result);
+                        } else {
+                                wasm_valtype_vec_new_empty(&results);
+                        }
+                        types[i] = wasm_functype_new(&params, &results);
+                }
                 const char *spaces[] = { "engine", "env" };
                 for (size_t k = 0; k < 2 && !error; k++) {
-                        error = wasmtime_linker_define_func(resource->linker, spaces[k], strlen(spaces[k]), MODULE_IMPORTS[i].name, strlen(MODULE_IMPORTS[i].name), types[i], MODULE_IMPORTS[i].callback, resource, NULL);
+                        error = wasmtime_linker_define_func(resource->linker, spaces[k], strlen(spaces[k]), imports[i].name, strlen(imports[i].name), types[i], imports[i].callback, resource, NULL);
                 }
         }
         wasm_trap_t *trap = NULL;
