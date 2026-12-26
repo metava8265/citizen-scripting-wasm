@@ -1,0 +1,31 @@
+namespace resource
+
+pub struct State { every: u64 }
+
+pub fn start() -> State needs { engine.Host } {
+        engine.log("bloodtest started")
+        engine.add_export("ping")
+        State { every: engine.set_interval(5000) }
+}
+
+pub fn event(mut s: State, e: engine.Event) needs { engine.Host } {
+        match e {
+                .Timer { id } => {
+                        if id == s.every {
+                                let answer = engine.call_export("cpptest", "position", [])
+                                if answer.ok && answer.value.as_vector3() is .Some(at) {
+                                        engine.log("cpptest says the player is at ${at.x} ${at.y} ${at.z}")
+                                } else {
+                                        engine.log("cpptest's position export failed: ${answer.message}")
+                                }
+                                let _ = engine.emit("greet", [engine.Value.text("bloodtest")])
+                        }
+                }
+                .Export { name, .. } => {
+                        if name == "ping" {
+                                engine.answer(engine.Value.text("pong"))
+                        }
+                }
+                _ => {}
+        }
+}

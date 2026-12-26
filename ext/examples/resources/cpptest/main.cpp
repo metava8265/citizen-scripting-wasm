@@ -1,0 +1,16 @@
+#include <scripthook.h>
+
+Resource
+{
+        engine::log("cpptest started");
+        engine::addExport("position", [] {
+                return ENTITY::GET_ENTITY_COORDS(PLAYER::PLAYER_PED_ID(), 1);
+        });
+        engine::on("greet", [](std::string who) {
+                engine::log("greeted by", who, "from", engine::getInvokingResource());
+        });
+        engine::setInterval(5000, [] {
+                engine::Result pong = engine::callExport("bloodtest", "ping");
+                engine::log("bloodtest's ping export answered", pong.ok ? pong.value.asText() : pong.error);
+        });
+}

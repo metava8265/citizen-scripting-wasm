@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CEnergyConfigInfos>
+  <StaminaConfig>
+    <Item key="STAMINA_DEFAULT_HUMAN">
+      <RechargeProperties>
+        <BaseRechargeRate value="1000" />
+        <RechargeSprintingMultiplier value="10" />
+        <RechargeRunningMultiplier value="10" />
+      </RechargeProperties>
+    </Item>
+    <Item key="STAMINA_JOHN">
+      <RechargeProperties>
+        <BaseRechargeRate value="1000" />
+        <RechargeSprintingMultiplier value="10" />
+        <RechargeRunningMultiplier value="10" />
+      </RechargeProperties>
+    </Item>
+    <Item key="STAMINA_X_PLAYER">
+      <RechargeProperties>
+        <BaseRechargeRate value="1000" />
+        <RechargeSprintingMultiplier value="10" />
+        <RechargeRunningMultiplier value="10" />
+      </RechargeProperties>
+    </Item>
+    <Item key="STAMINA_SP_PLAYER">
+      <RechargeProperties>
+        <BaseRechargeRate value="1000" />
+        <RechargeSprintingMultiplier value="10" />
+        <RechargeRunningMultiplier value="10" />
+      </RechargeProperties>
+    </Item>
+  </StaminaConfig>
+  <EnergyReserveConfigs>
+    <Item key="PLAYER_STAMINA_RESERVE_CONFIG">
+      <EnergyReserves>
+        <Item type="EnergyReserveInfo">
+          <Type>ENERGY_TYPE_STAMINA_CRITICAL</Type>
+          <EnergyAmount value="100000" />
+          <EnergyCap value="100000" />
+        </Item>
+        <Item type="EnergyReserveInfo">
+          <Type>ENERGY_TYPE_STAMINA_WARNING</Type>
+          <EnergyAmount value="100000" />
+          <EnergyCap value="100000" />
+        </Item>
+        <Item type="EnergyReserveInfo">
+          <Type>ENERGY_TYPE_STAMINA_DEFAULT</Type>
+          <EnergyAmount value="100000" />
+          <EnergyCap value="100000" />
+        </Item>
+      </EnergyReserves>
+    </Item>
+  </EnergyReserveConfigs>
+</CEnergyConfigInfos>
