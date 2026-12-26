@@ -29,6 +29,7 @@ typedef struct Resource {
         wasmtime_func_t start;
         wasmtime_func_t tick;
         wasmtime_func_t exported;
+        wasmtime_func_t stop;
         s64 kept[2];
         char *answer;
         u32 answer_size;
@@ -36,6 +37,7 @@ typedef struct Resource {
         u64 stamp;
         u64 seen;
         bool exports;
+        bool stops;
         bool ready;
         bool loaded;
         bool faulted;

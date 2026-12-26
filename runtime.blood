@@ -9,6 +9,7 @@ pub enum Event {
         Export { name: str, args: Vec<Value>, caller: str },
         Tick { now: u64 },
         Timer { id: u64 },
+        Stop,
 }
 
 pub struct Answer { pub ok: bool, pub value: Value, pub code: str, pub message: str }
@@ -375,6 +376,13 @@ pub fn run_tick<R: std.Storable + ?Discard>(now_signed: i64, f: (mut R, Event) -
                 index = index + 1
         }
         set_invoking("")
+}
+
+pub fn run_stop<R: std.Storable + ?Discard>(f: (mut R, Event) -> () from { f }) needs { Host } {
+        let handle = Host.kept(1)
+        let .Some(state) = std.hot.try_box_take<R>(handle) else { return }
+        defer { std.hot.box_put<R>(handle, move state) }
+        f(mut state, .Stop)
 }
 
 pub fn run_export<R: std.Storable + ?Discard>(f: (mut R, Event) -> () from { f }) needs { Host } {

@@ -36,6 +36,12 @@ __attribute__((export_name("__engine_start"))) void engine_start(void)
         report();
 }
 
+__attribute__((export_name("__engine_stop"))) void engine_stop(void)
+{
+        const char *text = "hooktest stopped";
+        engine_log(0, text, (uint32_t)strlen(text));
+}
+
 __attribute__((export_name("__engine_tick"))) void engine_tick(int64_t now)
 {
         if (now - last >= 5000) {

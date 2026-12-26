@@ -3,6 +3,9 @@
 Resource
 {
         engine::log("cpptest started");
+        engine::onStop([] {
+                engine::log("cpptest stopped");
+        });
         engine::addExport("position", [] {
                 return ENTITY::GET_ENTITY_COORDS(PLAYER::PLAYER_PED_ID(), 1);
         });

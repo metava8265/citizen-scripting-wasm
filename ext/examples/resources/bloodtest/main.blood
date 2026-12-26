@@ -26,6 +26,9 @@ pub fn event(mut s: State, e: engine.Event) needs { engine.Host } {
                                 engine.answer(engine.Value.text("pong"))
                         }
                 }
+                .Stop => {
+                        engine.log("bloodtest stopped")
+                }
                 _ => {}
         }
 }

@@ -638,6 +638,7 @@ namespace engine {
                         uint64_t lastId = 0;
                         std::map<uint64_t, Timer> timers;
                         std::map<uint64_t, std::function<void()>> ticks;
+                        std::vector<std::function<void()>> stops;
                         std::map<uint64_t, Listener> listeners;
                         std::map<std::string, Callable> exports;
                         std::string invoking;
@@ -1110,6 +1111,11 @@ namespace engine {
                 return detail::state().ticks.erase(id) > 0;
         }
 
+        inline void onStop(std::function<void()> run)
+        {
+                detail::state().stops.push_back(std::move(run));
+        }
+
         template<typename F>
         Off on(std::string name, F handler)
         {
@@ -1176,4 +1182,5 @@ namespace engine {
         extern "C" __attribute__((export_name("__engine_start"))) void __engine_start() { engine::detail::state().now = engine::nowMs(); engine::detail::guarded("The resource's start", engine_resource); } \
         extern "C" __attribute__((export_name("__engine_tick"))) void __engine_tick(int64_t now) { engine::detail::tick((uint64_t)now); } \
         extern "C" __attribute__((export_name("__engine_export"))) void __engine_export() { engine::detail::answer(); } \
+        extern "C" __attribute__((export_name("__engine_stop"))) void __engine_stop() { for (const std::function<void()> &run : engine::detail::state().stops) { engine::detail::guarded("An onStop handler", run); } } \
         static void engine_resource()

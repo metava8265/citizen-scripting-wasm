@@ -522,6 +522,7 @@ bool module_load(Resource *resource)
         }
         resource->memory = memory.of.memory;
         resource->exports = module_export(resource, "__engine_export", &resource->exported);
+        resource->stops = module_export(resource, "__engine_stop", &resource->stop);
         resource->event_at = module_event_counts[module_event_queue ^ 1];
         resource->ready = true;
         bool set = !(module_export(resource, "_initialize", &setup) || module_export(resource, "__wasm_call_ctors", &setup)) || module_call(resource, &setup, NULL, 0, "its setup");
@@ -553,6 +554,9 @@ void module_tick(Resource *resource, s64 now)
 
 void module_free(Resource *resource)
 {
+        if (resource->loaded && !resource->faulted && resource->stops) {
+                module_call(resource, &resource->stop, NULL, 0, "its stop");
+        }
         if (resource->linker) {
                 wasmtime_linker_delete(resource->linker);
         }
@@ -569,6 +573,7 @@ void module_free(Resource *resource)
         resource->store = NULL;
         resource->module = NULL;
         resource->exports = false;
+        resource->stops = false;
         resource->ready = false;
         resource->loaded = false;
 }
