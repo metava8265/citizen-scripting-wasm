@@ -371,6 +371,15 @@ static wasm_trap_t *module_export_result(void *env, wasmtime_caller_t *caller, c
         return NULL;
 }
 
+static wasm_trap_t *module_keys(void *env, wasmtime_caller_t *caller, const wasmtime_val_t *args, size_t count, wasmtime_val_t *results, size_t result_count)
+{
+        (void)count;
+        (void)result_count;
+        results[0].kind = WASMTIME_I32;
+        results[0].of.i32 = (s32)module_hand(env, caller, (u32)args[0].of.i32, (u32)args[1].of.i32, (const char *)client_keys, sizeof client_keys);
+        return NULL;
+}
+
 static wasm_trap_t *module_invoke(void *env, wasmtime_caller_t *caller, const wasmtime_val_t *args, size_t count, wasmtime_val_t *results, size_t result_count)
 {
         (void)count;
@@ -468,6 +477,7 @@ bool module_load(Resource *resource)
                 { "notify", module_notify, 2, { WASM_I32, WASM_I32 }, 0, WASM_I32 },
                 { "keep", module_keep, 2, { WASM_I32, WASM_I64 }, 0, WASM_I32 },
                 { "kept", module_kept, 1, { WASM_I32 }, 1, WASM_I64 },
+                { "keys", module_keys, 2, { WASM_I32, WASM_I32 }, 1, WASM_I32 },
                 { "emit", module_emit, 6, { WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32 }, 1, WASM_I32 },
                 { "next_event", module_next_event, 2, { WASM_I32, WASM_I32 }, 1, WASM_I32 },
                 { "export_call", module_export_call, 6, { WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32 }, 1, WASM_I32 },

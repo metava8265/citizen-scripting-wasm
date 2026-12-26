@@ -28,6 +28,7 @@ extern "C" {
         __attribute__((import_module("engine"), import_name("export_args"))) int32_t __engine_export_args(char *out, uint32_t room);
         __attribute__((import_module("engine"), import_name("export_return"))) void __engine_export_return(int32_t ok, const char *data, uint32_t size);
         __attribute__((import_module("engine"), import_name("export_result"))) int32_t __engine_export_result(char *out, uint32_t room);
+        __attribute__((import_module("engine"), import_name("keys"))) int32_t __engine_keys(uint8_t *out, uint32_t room);
 }
 
 using Any = uint64_t;
@@ -639,6 +640,10 @@ namespace engine {
                         std::map<uint64_t, Timer> timers;
                         std::map<uint64_t, std::function<void()>> ticks;
                         std::vector<std::function<void()>> stops;
+                        std::map<uint64_t, std::function<void(int)>> keyDowns;
+                        std::map<uint64_t, std::function<void(int)>> keyUps;
+                        uint8_t keys[32] = {};
+                        uint8_t pressed[32] = {};
                         std::map<uint64_t, Listener> listeners;
                         std::map<std::string, Callable> exports;
                         std::string invoking;
@@ -1020,6 +1025,29 @@ namespace engine {
                         State &s = state();
                         s.now = now;
                         events();
+                        uint8_t current[32] = {};
+                        __engine_keys(current, sizeof current);
+                        std::vector<std::pair<int, bool>> changes;
+                        for (int vk = 1; vk < 256; vk++) {
+                                bool was = s.keys[vk >> 3] >> (vk & 7) & 1;
+                                bool is = current[vk >> 3] >> (vk & 7) & 1;
+                                if (was != is) {
+                                        changes.emplace_back(vk, is);
+                                }
+                        }
+                        for (int i = 0; i < 32; i++) {
+                                s.pressed[i] = (uint8_t)(current[i] & ~s.keys[i]);
+                                s.keys[i] = current[i];
+                        }
+                        for (const auto &[vk, down] : changes) {
+                                std::vector<std::function<void(int)>> runs;
+                                for (const auto &[id, run] : down ? s.keyDowns : s.keyUps) {
+                                        runs.push_back(run);
+                                }
+                                for (const auto &run : runs) {
+                                        guarded(down ? "An onKeyDown handler" : "An onKeyUp handler", [&] { run(vk); });
+                                }
+                        }
                         std::vector<std::function<void()>> ticks;
                         for (const auto &[id, run] : s.ticks) {
                                 ticks.push_back(run);
@@ -1111,6 +1139,32 @@ namespace engine {
                 return detail::state().ticks.erase(id) > 0;
         }
 
+        inline bool isKeyDown(int vk)
+        {
+                return vk > 0 && vk < 256 && (detail::state().keys[vk >> 3] >> (vk & 7) & 1);
+        }
+
+        inline bool isKeyJustPressed(int vk)
+        {
+                return vk > 0 && vk < 256 && (detail::state().pressed[vk >> 3] >> (vk & 7) & 1);
+        }
+
+        inline Off onKeyDown(std::function<void(int)> run)
+        {
+                detail::State &s = detail::state();
+                uint64_t id = ++s.lastId;
+                s.keyDowns[id] = std::move(run);
+                return [id] { return detail::state().keyDowns.erase(id) > 0; };
+        }
+
+        inline Off onKeyUp(std::function<void(int)> run)
+        {
+                detail::State &s = detail::state();
+                uint64_t id = ++s.lastId;
+                s.keyUps[id] = std::move(run);
+                return [id] { return detail::state().keyUps.erase(id) > 0; };
+        }
+
         inline void onStop(std::function<void()> run)
         {
                 detail::state().stops.push_back(std::move(run));
@@ -1179,7 +1233,7 @@ namespace engine {
 
 #define Resource \
         static void engine_resource(); \
-        extern "C" __attribute__((export_name("__engine_start"))) void __engine_start() { engine::detail::state().now = engine::nowMs(); engine::detail::guarded("The resource's start", engine_resource); } \
+        extern "C" __attribute__((export_name("__engine_start"))) void __engine_start() { engine::detail::state().now = engine::nowMs(); __engine_keys(engine::detail::state().keys, sizeof engine::detail::state().keys); engine::detail::guarded("The resource's start", engine_resource); } \
         extern "C" __attribute__((export_name("__engine_tick"))) void __engine_tick(int64_t now) { engine::detail::tick((uint64_t)now); } \
         extern "C" __attribute__((export_name("__engine_export"))) void __engine_export() { engine::detail::answer(); } \
         extern "C" __attribute__((export_name("__engine_stop"))) void __engine_stop() { for (const std::function<void()> &run : engine::detail::state().stops) { engine::detail::guarded("An onStop handler", run); } } \

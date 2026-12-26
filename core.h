@@ -44,6 +44,7 @@ typedef struct Resource {
 } Resource;
 
 extern wchar_t client_folder[520];
+extern u8 client_keys[32];
 extern const u8 client_notice_face[];
 extern const size_t client_notice_face_size;
 
@@ -71,6 +72,7 @@ void module_events_next_frame(void);
 void overlay_install(void);
 void overlay_notify(const char *text, size_t size);
 void overlay_quit(void);
+bool overlay_game_has_keys(void);
 void console_log(const char *line, size_t size);
 struct ImFont;
 bool console_draw(struct ImFont *face, float pixels, bool released, bool let_go, bool opened);

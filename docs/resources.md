@@ -70,6 +70,10 @@ The `Resource` block runs once when the resource starts.
 | `engine::onTick(fn)` | Run `fn` every frame |
 | `engine::offTick(id)` | Stop a tick handler |
 | `engine::onStop(fn)` | Run `fn` when the resource stops |
+| `engine::onKeyDown(fn)` | Run `fn` with the key code when a key goes down |
+| `engine::onKeyUp(fn)` | Run `fn` with the key code when a key goes up |
+| `engine::isKeyDown(vk)` | Whether a key is held |
+| `engine::isKeyJustPressed(vk)` | Whether a key went down this frame |
 | `engine::on(name, fn)` | Listen to an event |
 | `engine::once(name, fn)` | Listen to the next event only |
 | `engine::emit(name, args...)` | Send an event to every resource |
@@ -127,6 +131,8 @@ Natives are lower case, such as `player.player_ped_id()`.
 | `.Timer` | A timer fired *(`id`)* |
 | `.Local` | An event arrived *(`name`, `args`)* |
 | `.Export` | An export was called *(`name`, `args`, `caller`)* |
+| `.KeyDown` | A key went down *(`key`)* |
+| `.KeyUp` | A key went up *(`key`)* |
 | `.Stop` | The resource is stopping |
 
 Answer an `.Export` event with `engine.answer(value)`.
@@ -144,6 +150,8 @@ Answer an `.Export` event with `engine.answer(value)`.
 | `engine.on(name)` | Listen to an event |
 | `engine.once(name)` | Listen to the next event only |
 | `engine.off(id)` | Stop listening |
+| `engine.is_key_down(key)` | Whether a key is held |
+| `engine.is_key_just_pressed(key)` | Whether a key went down this frame |
 | `engine.emit(name, args)` | Send an event to every resource |
 | `engine.emit_to(resource, name, args)` | Send an event to one resource |
 | `engine.add_export(name)` | Let other resources call `name` |
@@ -174,6 +182,12 @@ __attribute__((export_name("__engine_tick"))) void engine_tick(int64_t now) { }
 ```
 
 See [hooktest](../ext/examples/resources/hooktest/main.c) for natives from C.
+
+### Keys
+
+Keys use Windows virtual-key codes, such as `0x74` for F5.
+
+Keys read as up while the F7 console has focus, or the game window is not in front.
 
 ### Events and exports
 

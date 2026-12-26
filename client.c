@@ -9,6 +9,7 @@
 #include <tlhelp32.h>
 
 wchar_t client_folder[520];
+u8 client_keys[32];
 #if __has_embed("ext/font/overlay.ttf")
 const u8 client_notice_face[] = {
 #embed "ext/font/overlay.ttf"
@@ -531,6 +532,11 @@ static void client_tick(void *context)
                 ReleaseSRWLockExclusive(&client_restart_lock);
                 for (size_t i = 0; i < restart_count; i++) {
                         client_restart(restarts[i]);
+                }
+                bool keys = overlay_game_has_keys();
+                for (int vk = 1; vk < 256; vk++) {
+                        u8 bit = (u8)(1 << (vk & 7));
+                        client_keys[vk >> 3] = keys && (GetAsyncKeyState(vk) & 0x8000) ? (u8)(client_keys[vk >> 3] | bit) : (u8)(client_keys[vk >> 3] & ~bit);
                 }
                 module_events_next_frame();
                 s64 now = (s64)GetTickCount64();

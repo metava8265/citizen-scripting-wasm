@@ -9,6 +9,8 @@ pub enum Event {
         Export { name: str, args: Vec<Value>, caller: str },
         Tick { now: u64 },
         Timer { id: u64 },
+        KeyDown { key: u32 },
+        KeyUp { key: u32 },
         Stop,
 }
 
@@ -26,6 +28,8 @@ pub struct Sdk {
         exports: Vec<str> = []
         answer: Option<Value> = .None
         invoking: str = ""
+        keys: Vec<u8> = []
+        pressed: Vec<u8> = []
 }
 
 pub struct Call {
@@ -130,6 +134,32 @@ pub fn answer(value: Value) needs { Host } {
         let s = take_sdk()
         defer { put_sdk(move s) }
         s.answer = .Some(value.clone())
+}
+
+priv fn read_keys() -> Vec<u8> needs { Host } {
+        let out = Vec.new<u8>()
+        for _ in 0..32 {
+                out.push(0)
+        }
+        let _ = Host.keys(mut out)
+        out
+}
+
+priv fn bit_set(bytes: [u8], key: u32) -> bool {
+        let at = (key / 8).to_u64()
+        at < bytes.len() && ((bytes[at].to_u64() >> (key % 8).to_u64()) & 1) == 1
+}
+
+pub fn is_key_down(key: u32) -> bool needs { Host } {
+        let s = take_sdk()
+        defer { put_sdk(move s) }
+        bit_set(s.keys, key)
+}
+
+pub fn is_key_just_pressed(key: u32) -> bool needs { Host } {
+        let s = take_sdk()
+        defer { put_sdk(move s) }
+        bit_set(s.pressed, key)
 }
 
 pub fn get_invoking_resource() -> str needs { Host } {
@@ -317,7 +347,7 @@ pub fn Call.took_entity(c: Call, k: u64) -> Entity {
 }
 
 pub fn run_start<R: std.Storable + ?Discard>(f: () -> R from { f }) needs { Host } {
-        Host.keep(0, std.hot.box_new<Sdk>(Sdk { now: Host.now().to_u64() }))
+        Host.keep(0, std.hot.box_new<Sdk>(Sdk { now: Host.now().to_u64(), keys: read_keys() }))
         match move std.hot.try_box_new<R>(f()) {
                 .Ok(handle) => Host.keep(1, handle),
                 .Err(state) => std.hot.box_put<R>(0, move state),
@@ -350,6 +380,28 @@ pub fn run_tick<R: std.Storable + ?Discard>(now_signed: i64, f: (mut R, Event) -
                         sources.push(from.clone())
                 }
                 record = pulled(0)
+        }
+        let current = read_keys()
+        {
+                let s = take_sdk()
+                defer { put_sdk(move s) }
+                let pressed = Vec.new<u8>()
+                for i in 0..32 {
+                        let was = if i < s.keys.len() { s.keys[i].to_u64() } else { 0 }
+                        let is = current[i].to_u64()
+                        pressed.push(((is ^ was) & is).to_u8())
+                        for bit in 0..8 {
+                                let before = (was >> bit) & 1
+                                let after = (is >> bit) & 1
+                                if after == 1 && before == 0 {
+                                        events.push(.KeyDown { key: (i * 8 + bit).to_u32() })
+                                } else if after == 0 && before == 1 {
+                                        events.push(.KeyUp { key: (i * 8 + bit).to_u32() })
+                                }
+                        }
+                }
+                s.keys = current.clone()
+                s.pressed = pressed
         }
         events.push(.Tick { now })
         {

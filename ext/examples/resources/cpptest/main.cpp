@@ -3,6 +3,11 @@
 Resource
 {
         engine::log("cpptest started");
+        engine::onKeyDown([](int vk) {
+                if (vk == 0x74) {
+                        engine::log("cpptest saw F5");
+                }
+        });
         engine::onStop([] {
                 engine::log("cpptest stopped");
         });

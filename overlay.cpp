@@ -560,6 +560,11 @@ extern "C" void overlay_notify(const char *text, size_t size)
         ReleaseSRWLockExclusive(&overlay_notice_lock);
 }
 
+extern "C" bool overlay_game_has_keys(void)
+{
+        return !overlay_focused() && (!overlay_window || GetForegroundWindow() == overlay_window);
+}
+
 extern "C" void overlay_quit(void)
 {
         PostMessageW(overlay_window, WM_SYSCOMMAND, SC_CLOSE, 0);

@@ -26,6 +26,11 @@ pub fn event(mut s: State, e: engine.Event) needs { engine.Host } {
                                 engine.answer(engine.Value.text("pong"))
                         }
                 }
+                .KeyDown { key } => {
+                        if key == 0x75 {
+                                engine.log("bloodtest saw F6")
+                        }
+                }
                 .Stop => {
                         engine.log("bloodtest stopped")
                 }
