@@ -1,0 +1,416 @@
+namespace engine
+
+@derive(Copy, Eq) pub struct Entity { pub low: u64 = 0, pub high: u64 = 0 }
+
+@derive(Copy) pub struct Vector3 { pub x: f32 = 0.0, pub y: f32 = 0.0, pub z: f32 = 0.0 }
+
+pub enum Event {
+        Local { name: str, args: Vec<Value> },
+        Export { name: str, args: Vec<Value>, caller: str },
+        Tick { now: u64 },
+        Timer { id: u64 },
+}
+
+pub struct Answer { pub ok: bool, pub value: Value, pub code: str, pub message: str }
+
+pub struct Listener { id: u64, name: str, once: bool }
+
+pub struct Timer { id: u64, at: u64, every: u64 }
+
+pub struct Sdk {
+        now: u64 = 0
+        last_id: u64 = 0
+        timers: Vec<Timer> = []
+        listeners: Vec<Listener> = []
+        exports: Vec<str> = []
+        answer: Option<Value> = .None
+        invoking: str = ""
+}
+
+pub struct Call {
+        args: Vec<u64> = []
+        outs: u32 = 0
+        out_count: u64 = 0
+        results: Vec<u64> = []
+}
+
+priv fn take_sdk() -> Sdk needs { Host } {
+        std.hot.box_take<Sdk>(Host.kept(0))
+}
+
+priv fn put_sdk(move s: Sdk) needs { Host } {
+        std.hot.box_put<Sdk>(Host.kept(0), move s)
+}
+
+pub fn log(text: str) needs { Host } {
+        Host.log(0, std.bytes.of_str(text))
+}
+
+pub fn warn(text: str) needs { Host } {
+        Host.log(1, std.bytes.of_str(text))
+}
+
+pub fn error(text: str) needs { Host } {
+        Host.log(2, std.bytes.of_str(text))
+}
+
+pub fn notify(text: str) needs { Host } {
+        Host.notify(std.bytes.of_str(text))
+}
+
+pub fn now_ms() -> u64 needs { Host } {
+        Host.now().to_u64()
+}
+
+priv fn add_timer(ms: u64, every: u64) -> u64 needs { Host } {
+        let s = take_sdk()
+        defer { put_sdk(move s) }
+        s.last_id = s.last_id + 1
+        s.timers.push(Timer { id: s.last_id, at: s.now + ms, every })
+        s.last_id
+}
+
+pub fn set_timeout(ms: u64) -> u64 needs { Host } {
+        add_timer(ms, 0)
+}
+
+pub fn set_interval(ms: u64) -> u64 needs { Host } {
+        add_timer(ms, std.num.max(ms, 1))
+}
+
+pub fn clear_timer(id: u64) -> bool needs { Host } {
+        let s = take_sdk()
+        defer { put_sdk(move s) }
+        let before = s.timers.len()
+        s.timers.retain { t => t.id != id }
+        s.timers.len() != before
+}
+
+priv fn listen(name: str, once: bool) -> u64 needs { Host } {
+        let s = take_sdk()
+        defer { put_sdk(move s) }
+        s.last_id = s.last_id + 1
+        s.listeners.push(Listener { id: s.last_id, name: name.clone(), once })
+        s.last_id
+}
+
+pub fn on(name: str) -> u64 needs { Host } {
+        listen(name, false)
+}
+
+pub fn once(name: str) -> u64 needs { Host } {
+        listen(name, true)
+}
+
+pub fn off(id: u64) -> bool needs { Host } {
+        let s = take_sdk()
+        defer { put_sdk(move s) }
+        let before = s.listeners.len()
+        s.listeners.retain { l => l.id != id }
+        s.listeners.len() != before
+}
+
+pub fn emit_to(resource: str, name: str, args: [Value]) -> bool needs { Host } {
+        Host.emit(std.bytes.of_str(resource), std.bytes.of_str(name), pack_args(args)) != 0
+}
+
+pub fn emit(name: str, args: [Value]) -> bool needs { Host } {
+        emit_to("", name, args)
+}
+
+pub fn add_export(name: str) needs { Host } {
+        let s = take_sdk()
+        defer { put_sdk(move s) }
+        s.exports.retain { e => e != name }
+        s.exports.push(name.clone())
+}
+
+pub fn answer(value: Value) needs { Host } {
+        let s = take_sdk()
+        defer { put_sdk(move s) }
+        s.answer = .Some(value.clone())
+}
+
+pub fn get_invoking_resource() -> str needs { Host } {
+        let s = take_sdk()
+        defer { put_sdk(move s) }
+        s.invoking.clone()
+}
+
+priv fn set_invoking(from: str) needs { Host } {
+        let s = take_sdk()
+        defer { put_sdk(move s) }
+        s.invoking = from.clone()
+}
+
+priv fn pull(kind: i32, mut out: Vec<u8>) -> i32 needs { Host } {
+        match kind {
+                0 => Host.next_event(mut out),
+                1 => Host.export_args(mut out),
+                _ => Host.export_result(mut out),
+        }
+}
+
+priv fn pulled(kind: i32) -> Vec<u8> needs { Host } {
+        let out = Vec.new<u8>()
+        for _ in 0..512 {
+                out.push(0)
+        }
+        let size = pull(kind, mut out)
+        if size.to_u64() > out.len() {
+                while out.len() < size.to_u64() {
+                        out.push(0)
+                }
+                let _ = pull(kind, mut out)
+        }
+        let kept = Vec.new<u8>()
+        for i in 0..std.num.min(std.num.max(size, 0).to_u64(), out.len()) {
+                kept.push(out[i])
+        }
+        kept
+}
+
+priv fn received(record: [u8], mut at: u64) -> str {
+        if record.len() < at + 4 {
+                at = record.len()
+                return ""
+        }
+        let size = std.num.min((record[at].to_u64() | (record[at + 1].to_u64() << 8) | (record[at + 2].to_u64() << 16) | (record[at + 3].to_u64() << 24)), record.len() - at - 4)
+        let text = std.text.from_utf8_lossy(record[at + 4..at + 4 + size])
+        at = at + 4 + size
+        text
+}
+
+pub fn call_export(resource: str, name: str, args: [Value]) -> Answer needs { Host } {
+        let status = Host.export_call(std.bytes.of_str(resource), std.bytes.of_str(name), pack_args(args))
+        let value = unpack(pulled(2)) ?? .Nil
+        if status == 1 {
+                return Answer { ok: true, value, code: "", message: "" }
+        }
+        Answer { ok: false, value: .Nil, code: if status == 0 { "error" } else { "unavailable" }, message: value.as_text() }
+}
+
+pub fn Entity.exists(e: Entity) -> bool {
+        e.low != 0 || e.high != 0
+}
+
+pub fn Call.new() -> Call {
+        Call {}
+}
+
+pub fn Call.put_int(mut c: Call, v: i32) {
+        c.args.push(v.to_u32().to_u64())
+}
+
+pub fn Call.put_bool(mut c: Call, v: bool) {
+        c.args.push(if v { 1 } else { 0 })
+}
+
+pub fn Call.put_float(mut c: Call, v: f32) {
+        c.args.push(v.to_bits().to_u64())
+}
+
+pub fn Call.put_entity(mut c: Call, v: Entity) {
+        c.args.push(v.low)
+        c.args.push(v.high)
+}
+
+pub fn Call.put_vector(mut c: Call, v: Vector3) {
+        c.args.push(v.x.to_bits().to_u64() | (v.y.to_bits().to_u64() << 32))
+        c.args.push(v.z.to_bits().to_u64())
+}
+
+pub fn Call.put_text(mut c: Call, v: str) needs { Host } {
+        Host.native_text(c.args.len().to_u32(), std.bytes.of_str(v))
+        c.args.push(0)
+}
+
+priv fn Call.mark(mut c: Call) {
+        let bit: u32 = 1
+        c.outs = c.outs | (bit << c.args.len().to_u32())
+        c.out_count = c.out_count + 1
+}
+
+pub fn Call.out_int(mut c: Call, v: i32) {
+        c.mark()
+        c.args.push(v.to_u32().to_u64())
+}
+
+pub fn Call.out_float(mut c: Call, v: f32) {
+        c.mark()
+        c.args.push(v.to_bits().to_u64())
+}
+
+pub fn Call.out_bool(mut c: Call, v: bool) {
+        c.mark()
+        c.args.push(if v { 1 } else { 0 })
+}
+
+pub fn Call.out_any(mut c: Call, v: u64) {
+        c.mark()
+        c.args.push(v)
+}
+
+pub fn Call.out_vector(mut c: Call, v: Vector3) {
+        c.mark()
+        c.args.push(0)
+}
+
+pub fn Call.out_entity(mut c: Call, v: Entity) {
+        c.mark()
+        c.args.push(0)
+}
+
+pub fn Call.run(mut c: Call, hash: u64) needs { Host } {
+        let room = 4 + 2 * c.out_count
+        c.results.clear()
+        for _ in 0..room {
+                c.results.push(0)
+        }
+        let _ = Host.native(hash, c.args, c.outs, mut c.results)
+}
+
+pub fn Call.integer(c: Call) -> i32 {
+        c.results[0].to_u32().to_i32()
+}
+
+pub fn Call.boolean(c: Call) -> bool {
+        c.results[0].to_u8() != 0
+}
+
+pub fn Call.number(c: Call) -> f32 {
+        std.f32.from_bits(c.results[0].to_u32())
+}
+
+pub fn Call.entity(c: Call) -> Entity {
+        Entity { low: c.results[0], high: c.results[1] }
+}
+
+pub fn Call.vector(c: Call) -> Vector3 {
+        Vector3 { x: std.f32.from_bits(c.results[0].to_u32()), y: std.f32.from_bits((c.results[0] >> 32).to_u32()), z: std.f32.from_bits(c.results[1].to_u32()) }
+}
+
+pub fn Call.took_int(c: Call, k: u64) -> i32 {
+        c.results[4 + 2 * k].to_u32().to_i32()
+}
+
+pub fn Call.took_float(c: Call, k: u64) -> f32 {
+        std.f32.from_bits(c.results[4 + 2 * k].to_u32())
+}
+
+pub fn Call.took_bool(c: Call, k: u64) -> bool {
+        c.results[4 + 2 * k].to_u32() != 0
+}
+
+pub fn Call.took_any(c: Call, k: u64) -> u64 {
+        c.results[4 + 2 * k]
+}
+
+pub fn Call.took_vector(c: Call, k: u64) -> Vector3 {
+        let at = c.results[4 + 2 * k]
+        Vector3 { x: std.f32.from_bits(at.to_u32()), y: std.f32.from_bits((at >> 32).to_u32()), z: std.f32.from_bits(c.results[5 + 2 * k].to_u32()) }
+}
+
+pub fn Call.took_entity(c: Call, k: u64) -> Entity {
+        Entity { low: c.results[4 + 2 * k], high: c.results[5 + 2 * k] }
+}
+
+pub fn run_start<R: std.Storable + ?Discard>(f: () -> R from { f }) needs { Host } {
+        Host.keep(0, std.hot.box_new<Sdk>(Sdk { now: Host.now().to_u64() }))
+        match move std.hot.try_box_new<R>(f()) {
+                .Ok(handle) => Host.keep(1, handle),
+                .Err(state) => std.hot.box_put<R>(0, move state),
+        }
+}
+
+pub fn run_tick<R: std.Storable + ?Discard>(now_signed: i64, f: (mut R, Event) -> () from { f }) needs { Host } {
+        let now = now_signed.to_u64()
+        let events = Vec.new<Event>()
+        let sources = Vec.new<str>()
+        let record = pulled(0)
+        while record.len() > 0 {
+                let at: u64 = 0
+                let from = received(record, mut at)
+                let name = received(record, mut at)
+                let args = unpack_args(record[at..record.len()])
+                let heard: u64 = 0
+                {
+                        let s = take_sdk()
+                        defer { put_sdk(move s) }
+                        for l in s.listeners {
+                                if l.name == name {
+                                        heard = heard + 1
+                                }
+                        }
+                        s.listeners.retain { l => !(l.once && l.name == name) }
+                }
+                if heard > 0 {
+                        events.push(.Local { name: name.clone(), args: args.clone() })
+                        sources.push(from.clone())
+                }
+                record = pulled(0)
+        }
+        events.push(.Tick { now })
+        {
+                let s = take_sdk()
+                defer { put_sdk(move s) }
+                s.now = now
+                for t in mut s.timers {
+                        if t.at <= now {
+                                events.push(.Timer { id: t.id })
+                                if t.every > 0 {
+                                        t.at = now + t.every
+                                }
+                        }
+                }
+                s.timers.retain { t => t.every > 0 || t.at > now }
+        }
+        let handle = Host.kept(1)
+        let .Some(state) = std.hot.try_box_take<R>(handle) else { return }
+        defer { std.hot.box_put<R>(handle, move state) }
+        let index: u64 = 0
+        for e in move events {
+                set_invoking(if index < sources.len() { sources[index].clone() } else { "" })
+                f(mut state, e)
+                index = index + 1
+        }
+        set_invoking("")
+}
+
+pub fn run_export<R: std.Storable + ?Discard>(f: (mut R, Event) -> () from { f }) needs { Host } {
+        let record = pulled(1)
+        let at: u64 = 0
+        let caller = received(record, mut at)
+        let name = received(record, mut at)
+        let args = unpack_args(record[at..record.len()])
+        let exported = false
+        {
+                let s = take_sdk()
+                defer { put_sdk(move s) }
+                for e in s.exports {
+                        if e == name {
+                                exported = true
+                        }
+                }
+                s.answer = .None
+        }
+        let handle = Host.kept(1)
+        if !exported {
+                Host.export_return(0, pack(.Text("there is no export named $name")))
+                return
+        }
+        let .Some(state) = std.hot.try_box_take<R>(handle) else {
+                Host.export_return(0, pack(.Text("the resource is busy")))
+                return
+        }
+        set_invoking(caller)
+        f(mut state, .Export { name: name.clone(), args: args.clone(), caller: caller.clone() })
+        std.hot.box_put<R>(handle, move state)
+        set_invoking("")
+        let given = {
+                let s = take_sdk()
+                defer { put_sdk(move s) }
+                std.mem.replace(mut s.answer, .None)
+        }
+        Host.export_return(1, pack(given ?? .Nil))
+}

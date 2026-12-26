@@ -1,0 +1,401 @@
+namespace engine
+
+pub enum Value {
+        Nil,
+        Bool(bool),
+        Int(i64),
+        Float(f64),
+        Text(str),
+        Bytes(Vec<u8>),
+        Array(Vec<Value>),
+        Map(Vec<(Value, Value)>),
+        Vector(Vector3),
+        Entity(Entity),
+}
+
+pub fn Value.text(s: str) -> Value {
+        .Text(s.clone())
+}
+
+pub fn Value.bytes(b: [u8]) -> Value {
+        .Bytes(b.to_vec())
+}
+
+pub fn Value.array() -> Value {
+        .Array(Vec.new<Value>())
+}
+
+pub fn Value.map() -> Value {
+        .Map(Vec.new<(Value, Value)>())
+}
+
+pub fn Value.is_nil(v: Value) -> bool {
+        v is .Nil
+}
+
+pub fn Value.is_text(v: Value) -> bool {
+        v is .Text(_)
+}
+
+pub fn Value.is_number(v: Value) -> bool {
+        v is .Int(_) | .Float(_)
+}
+
+pub fn Value.is_map(v: Value) -> bool {
+        v is .Map(_)
+}
+
+pub fn Value.is_array(v: Value) -> bool {
+        v is .Array(_)
+}
+
+pub fn Value.as_bool(v: Value) -> bool {
+        match v {
+                .Bool(b) => b,
+                .Int(n) => n != 0,
+                _ => false,
+        }
+}
+
+pub fn Value.as_int(v: Value) -> i64 {
+        match v {
+                .Int(n) => n,
+                .Float(f) => if f.is_finite() && f < 9.2e18 && f > -9.2e18 { f.to_i64() } else { 0 },
+                .Bool(b) => if b { 1 } else { 0 },
+                _ => 0,
+        }
+}
+
+pub fn Value.as_float(v: Value) -> f64 {
+        match v {
+                .Float(f) => f,
+                .Int(n) => n.to_f64(),
+                _ => 0.0,
+        }
+}
+
+pub fn Value.as_text(v: Value) -> str {
+        match v {
+                .Text(t) => t.clone(),
+                .Bytes(b) => std.text.from_utf8_lossy(b),
+                _ => "",
+        }
+}
+
+pub fn Value.as_vector3(v: Value) -> Option<Vector3> {
+        match v {
+                .Vector(at) => .Some(at),
+                .Array(items) => {
+                        if items.len() >= 3 && items[0].is_number() && items[1].is_number() && items[2].is_number() {
+                                .Some(Vector3 { x: items[0].as_float().to_f32(), y: items[1].as_float().to_f32(), z: items[2].as_float().to_f32() })
+                        } else {
+                                .None
+                        }
+                }
+                _ => .None,
+        }
+}
+
+pub fn Value.as_entity(v: Value) -> Entity {
+        if v is .Entity(e) { e } else { Entity {} }
+}
+
+pub fn Value.size(v: Value) -> u64 {
+        match v {
+                .Array(items) => items.len(),
+                .Map(pairs) => pairs.len(),
+                _ => 0,
+        }
+}
+
+pub fn Value.at(v: Value, i: u64) -> Value {
+        if v is .Array(items) && i < items.len() { items[i].clone() } else { .Nil }
+}
+
+pub fn Value.get(v: Value, key: str) -> Value {
+        if v is .Map(pairs) {
+                for pair in pairs {
+                        if pair.0 is .Text(name) && name == key {
+                                return pair.1.clone()
+                        }
+                }
+        }
+        .Nil
+}
+
+pub fn Value.has(v: Value, key: str) -> bool {
+        !(v.get(key) is .Nil)
+}
+
+pub fn Value.set(mut v: Value, key: str, move item: Value) {
+        let old = std.mem.replace(mut v, .Nil)
+        let pairs = match move old {
+                .Map(p) => p,
+                _ => Vec.new<(Value, Value)>(),
+        }
+        let found: u64 = pairs.len()
+        for i in 0..pairs.len() {
+                if pairs[i].0 is .Text(name) && name == key {
+                        found = i
+                }
+        }
+        if found < pairs.len() {
+                pairs[found].1 = move item
+        } else {
+                pairs.push((Value.text(key), move item))
+        }
+        v = .Map(move pairs)
+}
+
+pub fn Value.push(mut v: Value, move item: Value) {
+        let old = std.mem.replace(mut v, .Nil)
+        let items = match move old {
+                .Array(list) => list,
+                _ => Vec.new<Value>(),
+        }
+        items.push(move item)
+        v = .Array(move items)
+}
+
+pub fn args_at(args: [Value], i: u64) -> Value {
+        if i < args.len() { args[i].clone() } else { .Nil }
+}
+
+pub fn describe(v: Value) -> str {
+        match v {
+                .Nil => "nil",
+                .Bool(b) => if b { "true" } else { "false" },
+                .Int(n) => "${n}",
+                .Float(f) => "${f}",
+                .Text(t) => t.clone(),
+                .Bytes(b) => std.text.from_utf8_lossy(b),
+                .Vector(at) => "${at.x} ${at.y} ${at.z}",
+                .Entity(e) => "${e.high}:${e.low}",
+                .Array(items) => {
+                        let out = "[".clone()
+                        for i in 0..items.len() {
+                                if i > 0 {
+                                        out.push(", ")
+                                }
+                                out.push(describe(items[i]))
+                        }
+                        out.push("]")
+                        out
+                }
+                .Map(pairs) => {
+                        let out = "{".clone()
+                        for i in 0..pairs.len() {
+                                if i > 0 {
+                                        out.push(", ")
+                                }
+                                out.push("${describe(pairs[i].0)}: ${describe(pairs[i].1)}")
+                        }
+                        out.push("}")
+                        out
+                }
+        }
+}
+
+priv fn sized(mut out: std.bytes.Bytes, small: u8, b8: u8, b16: u8, b32: u8, size: u64, small_most: u64) {
+        if size <= small_most && small != 0 {
+                out.push_byte(small | size.to_u8())
+        } else if size <= 255 && b8 != 0 {
+                out.push_byte(b8)
+                out.push_byte(size.to_u8())
+        } else if size <= 65535 {
+                out.push_byte(b16)
+                out.push_u16_be(size.to_u16())
+        } else {
+                out.push_byte(b32)
+                out.push_u32_be(size.to_u32())
+        }
+}
+
+priv fn push_le(mut out: std.bytes.Bytes, value: u64, size: u64) {
+        for i in 0..size {
+                out.push_byte(((value >> (8 * i)) & 255).to_u8())
+        }
+}
+
+priv fn read_le(bytes: [u8], at: u64, size: u64) -> u64 {
+        let value: u64 = 0
+        for i in 0..size {
+                value = value | (bytes[at + i].to_u64() << (8 * i))
+        }
+        value
+}
+
+priv fn pack_into(mut out: std.bytes.Bytes, v: Value, depth: u64) {
+        if depth > 32 {
+                out.push_byte(0xC0)
+                return
+        }
+        match v {
+                .Nil => out.push_byte(0xC0),
+                .Bool(b) => out.push_byte(if b { 0xC3 } else { 0xC2 }),
+                .Int(n) => {
+                        if n >= 0 && n <= 127 {
+                                out.push_byte(n.to_u8())
+                        } else if n < 0 && n >= -32 {
+                                out.push_byte(n.to_u8())
+                        } else {
+                                out.push_byte(0xD3)
+                                out.push_u64_be(n.to_u64())
+                        }
+                }
+                .Float(f) => {
+                        out.push_byte(0xCB)
+                        out.push_u64_be(f.to_bits())
+                }
+                .Text(t) => {
+                        sized(mut out, 0xA0, 0xD9, 0xDA, 0xDB, t.len(), 31)
+                        out.push_str(t)
+                }
+                .Bytes(b) => {
+                        sized(mut out, 0, 0xC4, 0xC5, 0xC6, b.len(), 0)
+                        out.push_bytes(b)
+                }
+                .Array(items) => {
+                        sized(mut out, 0x90, 0, 0xDC, 0xDD, items.len(), 15)
+                        for item in items {
+                                pack_into(mut out, item, depth + 1)
+                        }
+                }
+                .Map(pairs) => {
+                        sized(mut out, 0x80, 0, 0xDE, 0xDF, pairs.len(), 15)
+                        for pair in pairs {
+                                pack_into(mut out, pair.0, depth + 1)
+                                pack_into(mut out, pair.1, depth + 1)
+                        }
+                }
+                .Vector(at) => {
+                        out.push_byte(0xC7)
+                        out.push_byte(12)
+                        out.push_byte(21)
+                        push_le(mut out, at.x.to_bits().to_u64(), 4)
+                        push_le(mut out, at.y.to_bits().to_u64(), 4)
+                        push_le(mut out, at.z.to_bits().to_u64(), 4)
+                }
+                .Entity(e) => {
+                        out.push_byte(0xD8)
+                        out.push_byte(30)
+                        push_le(mut out, e.low, 8)
+                        push_le(mut out, e.high, 8)
+                }
+        }
+}
+
+pub fn pack(v: Value) -> Vec<u8> {
+        let out = std.bytes.Bytes.new()
+        pack_into(mut out, v, 0)
+        out.into_vec()
+}
+
+pub fn pack_args(args: [Value]) -> Vec<u8> {
+        let out = std.bytes.Bytes.new()
+        sized(mut out, 0x90, 0, 0xDC, 0xDD, args.len(), 15)
+        for arg in args {
+                pack_into(mut out, arg, 0)
+        }
+        out.into_vec()
+}
+
+priv fn read_be(mut r: std.bytes.Reader, size: u64) -> Option<u64> {
+        let value: u64 = 0
+        for _i in 0..size {
+                let .Some(b) = r.u8() else { return .None }
+                value = (value << 8) | b.to_u64()
+        }
+        .Some(value)
+}
+
+priv fn extension(kind: u8, bytes: [u8]) -> Value {
+        if kind == 21 && bytes.len() >= 12 {
+                return .Vector(Vector3 { x: std.f32.from_bits(read_le(bytes, 0, 4).to_u32()), y: std.f32.from_bits(read_le(bytes, 4, 4).to_u32()), z: std.f32.from_bits(read_le(bytes, 8, 4).to_u32()) })
+        }
+        if kind == 30 && bytes.len() == 16 {
+                return .Entity(Entity { low: read_le(bytes, 0, 8), high: read_le(bytes, 8, 8) })
+        }
+        .Nil
+}
+
+priv fn read_items(mut r: std.bytes.Reader, count: u64, depth: u64) -> Option<Value> {
+        if count > r.remaining() { return .None }
+        let items = Vec.with_capacity<Value>(count)
+        for _i in 0..count {
+                items.push(read_value(mut r, depth + 1)?)
+        }
+        .Some(.Array(move items))
+}
+
+priv fn read_pairs(mut r: std.bytes.Reader, count: u64, depth: u64) -> Option<Value> {
+        if count > r.remaining() { return .None }
+        let pairs = Vec.with_capacity<(Value, Value)>(count)
+        for _i in 0..count {
+                let key = read_value(mut r, depth + 1)?
+                let item = read_value(mut r, depth + 1)?
+                pairs.push((move key, move item))
+        }
+        .Some(.Map(move pairs))
+}
+
+priv fn read_text(mut r: std.bytes.Reader, size: u64) -> Option<Value> {
+        let bytes = r.take(size)?
+        .Some(.Text(std.text.from_utf8_lossy(bytes)))
+}
+
+priv fn read_value(mut r: std.bytes.Reader, depth: u64) -> Option<Value> {
+        if depth > 32 { return .None }
+        let lead = r.u8()?
+        if lead <= 0x7F { return .Some(.Int(lead.to_i64())) }
+        if lead >= 0xE0 { return .Some(.Int(lead.to_i8().to_i64())) }
+        if (lead & 0xE0) == 0xA0 { return read_text(mut r, (lead & 0x1F).to_u64()) }
+        if (lead & 0xF0) == 0x90 { return read_items(mut r, (lead & 0x0F).to_u64(), depth) }
+        if (lead & 0xF0) == 0x80 { return read_pairs(mut r, (lead & 0x0F).to_u64(), depth) }
+        match lead {
+                0xC0 => .Some(.Nil),
+                0xC2 => .Some(.Bool(false)),
+                0xC3 => .Some(.Bool(true)),
+                0xC4 | 0xC5 | 0xC6 => {
+                        let size = read_be(mut r, 1u64 << (lead - 0xC4).to_u64())?
+                        .Some(.Bytes(r.take(size)?.to_vec()))
+                }
+                0xC7 | 0xC8 | 0xC9 => {
+                        let size = read_be(mut r, 1u64 << (lead - 0xC7).to_u64())?
+                        let kind = r.u8()?
+                        .Some(extension(kind, r.take(size)?))
+                }
+                0xCA => .Some(.Float(std.f32.from_bits(r.u32_be()?).to_f64())),
+                0xCB => .Some(.Float(std.f64.from_bits(r.u64_be()?))),
+                0xCC | 0xCD | 0xCE | 0xCF => .Some(.Int(read_be(mut r, 1u64 << (lead - 0xCC).to_u64())?.to_i64())),
+                0xD0 => .Some(.Int(r.i8()?.to_i64())),
+                0xD1 => .Some(.Int(r.i16_be()?.to_i64())),
+                0xD2 => .Some(.Int(r.i32_be()?.to_i64())),
+                0xD3 => .Some(.Int(r.i64_be()?)),
+                0xD4 | 0xD5 | 0xD6 | 0xD7 | 0xD8 => {
+                        let kind = r.u8()?
+                        .Some(extension(kind, r.take(1u64 << (lead - 0xD4).to_u64())?))
+                }
+                0xD9 | 0xDA | 0xDB => {
+                        let size = read_be(mut r, 1u64 << (lead - 0xD9).to_u64())?
+                        read_text(mut r, size)
+                }
+                0xDC => read_items(mut r, r.u16_be()?.to_u64(), depth),
+                0xDD => read_items(mut r, r.u32_be()?.to_u64(), depth),
+                0xDE => read_pairs(mut r, r.u16_be()?.to_u64(), depth),
+                0xDF => read_pairs(mut r, r.u32_be()?.to_u64(), depth),
+                _ => .None,
+        }
+}
+
+pub fn unpack(data: [u8]) -> Option<Value> {
+        let r = std.bytes.Reader.new(data)
+        read_value(mut r, 0)
+}
+
+pub fn unpack_args(data: [u8]) -> Vec<Value> {
+        match move unpack(data) {
+                .Some(.Array(items)) => items,
+                _ => Vec.new<Value>(),
+        }
+}

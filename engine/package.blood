@@ -1,7 +1,0 @@
-Package {
-    name: "engine"
-    ffi: Ffi {
-        symbols: ["log", "listen", "send", "send_to", "engine_event", "cancel", "invoke", "service", "native", "read_file", "resource", "take", "error", "reply", "token", "budget", "now", "stop", "worker_start", "worker_poll", "process_start", "process_poll", "keep", "kept", "random", "clock", "pause", "next_event", "blood_alloc", "blood_free"]
-        common: Link { ld_flags: ["--allow-undefined"] }
-    }
-}

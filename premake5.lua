@@ -1,53 +1,41 @@
 local component = dofile("component.lua")
 
-newoption {
-        trigger = "install",
-        value = "PATH",
-        description = "Install libwasm.so and game/ into PATH after each build, e.g. build/server/etc/webassembly",
-}
-
-workspace "citizen-scripting-wasm"
+workspace "gtaviscripthook"
         configurations { "Debug", "Release" }
-        architecture "x86_64"
         language "C++"
-        cppdialect "C++23"
-        toolset "clang"
+        cppdialect "C++20"
+        cdialect "C23"
+        warnings "Off"
         location "build"
-
-project "citizen-scripting-wasm"
-        kind "SharedLib"
-        targetname "wasm"
-        targetprefix "lib"
-        targetdir "build/webassembly"
-        files {
-                "compiler.cpp",
-                "IScriptRuntime.cpp",
-        }
-        includedirs { "." }
-        visibility "Hidden"
-        pic "On"
-        component()
         filter "configurations:Debug"
                 symbols "On"
                 optimize "Off"
         filter "configurations:Release"
-                optimize "On"
+                optimize "Speed"
+                defines { "NDEBUG" }
         filter {}
-        prebuildcommands {
-                '{RMDIR} "%{cfg.buildtarget.directory}/game"',
-                '{MKDIR} "%{cfg.buildtarget.directory}/game/cpp"',
-                '{MKDIR} "%{cfg.buildtarget.directory}/game/blood"',
-                'cp "%{wks.location}"/../engine/*.h "%{cfg.buildtarget.directory}/game/cpp/"',
-                'cp "%{wks.location}"/../engine/*.blood "%{cfg.buildtarget.directory}/game/blood/"',
+        targetdir "build"
+        objdir "build/obj/%{prj.name}/%{cfg.buildcfg}"
+
+component.projects()
+
+project "gtaviscripthook"
+        kind "SharedLib"
+        language "C++"
+        cppdialect "C++20"
+        toolset "clang"
+        files {
+                "*.c",
+                "*.cpp",
         }
-        local install = _OPTIONS["install"]
-        if install then
-                install = path.getabsolute((install:gsub("^~", os.getenv("HOME") or "~")))
-                prebuildcommands {
-                        ('mkdir -p "%s"'):format(install),
-                        ('rm -rf "%s/game.new" && cp -r "%%{cfg.buildtarget.directory}/game" "%s/game.new" && rm -rf "%s/game" && mv "%s/game.new" "%s/game"'):format(install, install, install, install, install),
-                }
-                postbuildcommands {
-                        ('cp "%%{cfg.buildtarget.abspath}" "%s/libwasm.so.new" && mv -f "%s/libwasm.so.new" "%s/libwasm.so"'):format(install, install, install),
-                }
-        end
+        component.link()
+        warnings "Extra"
+        buildoptions { "-fms-extensions" }
+        defines { "NOMINMAX" }
+        linkoptions { "-static" }
+        filter "configurations:Release"
+                linkoptions { "-s" }
+        filter {}
+        links { "dxgi", "d3dcompiler" }
+        implibdir "build/obj/%{prj.name}/%{cfg.buildcfg}"
+        targetname "winmm"
