@@ -30,6 +30,7 @@ extern "C" {
         __attribute__((import_module("engine"), import_name("export_result"))) int32_t __engine_export_result(char *out, uint32_t room);
         __attribute__((import_module("engine"), import_name("keys"))) int32_t __engine_keys(uint8_t *out, uint32_t room);
         __attribute__((import_module("engine"), import_name("resource_name"))) int32_t __engine_resource_name(char *out, uint32_t room);
+        __attribute__((import_module("engine"), import_name("metadata"))) int32_t __engine_metadata(const char *resource, uint32_t resource_size, const char *key, uint32_t key_size, char *out, uint32_t room);
         __attribute__((import_module("engine"), import_name("global"))) int32_t __engine_global(uint32_t hash, uint32_t offset, uint32_t width, void *data, int32_t write);
 }
 
@@ -1262,6 +1263,17 @@ namespace engine {
                 char name[128];
                 int32_t size = __engine_resource_name(name, sizeof name);
                 return std::string(name, size > 0 && size <= (int32_t)sizeof name ? (size_t)size : 0);
+        }
+
+        inline std::optional<std::string> getResourceMetadata(std::string_view resource, std::string_view key)
+        {
+                std::string value(1024, '\0');
+                int32_t size = __engine_metadata(resource.data(), (uint32_t)resource.size(), key.data(), (uint32_t)key.size(), value.data(), (uint32_t)value.size());
+                if (size < 0) {
+                        return std::nullopt;
+                }
+                value.resize((size_t)size);
+                return value;
         }
 
         inline const std::string &getInvokingResource()

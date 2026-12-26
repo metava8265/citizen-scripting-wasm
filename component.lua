@@ -61,7 +61,7 @@ function Component.link()
         libdirs { ("%s/lib"):format(wasmtime) }
         defines { "IMGUI_DISABLE_OBSOLETE_FUNCTIONS", "IMGUI_DISABLE_DEFAULT_SHELL_FUNCTIONS", "IMGUI_DISABLE_WIN32_DEFAULT_IME_FUNCTIONS" }
         defines { "WASM_API_EXTERN=", "WASI_API_EXTERN=" }
-        links { "imgui", "wasmtime", "ws2_32", "advapi32", "userenv", "ntdll", "bcrypt", "ole32", "shell32", "kernel32", "user32", "oleaut32", "propsys", "runtimeobject" }
+        links { "imgui", "wasmtime", "dbghelp", "ws2_32", "advapi32", "userenv", "ntdll", "bcrypt", "ole32", "shell32", "kernel32", "user32", "oleaut32", "propsys", "runtimeobject" }
 end
 
 return Component

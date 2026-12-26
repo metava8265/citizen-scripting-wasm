@@ -140,12 +140,17 @@ static wasm_trap_t *module_text(void *env, wasmtime_caller_t *caller, wasmtime_v
         return NULL;
 }
 
+Resource *module_running;
+
 static bool module_call(Resource *resource, const wasmtime_func_t *function, const wasmtime_val_t *args, size_t count, const char *what)
 {
         wasmtime_context_t *context = wasmtime_store_context(resource->store);
         wasmtime_context_set_epoch_deadline(context, 50);
         wasm_trap_t *trap = NULL;
+        Resource *outer = module_running;
+        module_running = resource;
         wasmtime_error_t *error = wasmtime_func_call(context, function, args, count, NULL, 0, &trap);
+        module_running = outer;
         if (error || trap) {
                 module_report(resource, what, error, trap);
                 resource->faulted = true;
@@ -362,6 +367,35 @@ static wasm_trap_t *module_resource_name(void *env, wasmtime_caller_t *caller, w
         return NULL;
 }
 
+static wasm_trap_t *module_metadata(void *env, wasmtime_caller_t *caller, wasmtime_val_raw_t *args, size_t count)
+{
+        (void)count;
+        Resource *resource = env;
+        u32 name_size = (u32)args[1].i32;
+        u32 key_size = (u32)args[3].i32;
+        const char *name = module_text_at(resource, caller, (u32)args[0].i32, name_size);
+        const char *key = module_text_at(resource, caller, (u32)args[2].i32, key_size);
+        char wanted[128];
+        if (!name || !key || key_size == 0 || key_size >= sizeof wanted) {
+                return module_trap("metadata was given its resource or key outside the module's memory, or a key of more than 127 bytes");
+        }
+        memcpy(wanted, key, key_size);
+        wanted[key_size] = 0;
+        Resource *owner = name_size ? client_resource(name, name_size) : resource;
+        wchar_t path[600];
+        char *text = NULL;
+        size_t size = 0;
+        char value[1024];
+        bool found = false;
+        if (owner) {
+                _snwprintf(path, sizeof path / sizeof *path, L"%ls\\resource.ini", owner->root);
+                found = client_read_file(path, 1u << 20, &text, &size) && client_ini_find(text, "resource", wanted, value, sizeof value);
+                free(text);
+        }
+        args[0].i32 = found ? (s32)module_hand(resource, caller, (u32)args[4].i32, (u32)args[5].i32, value, (u32)strlen(value)) : -1;
+        return NULL;
+}
+
 static wasm_trap_t *module_global(void *env, wasmtime_caller_t *caller, wasmtime_val_raw_t *args, size_t count)
 {
         (void)count;
@@ -478,6 +512,7 @@ bool module_load(Resource *resource)
                 { "kept", module_kept, 1, { WASM_I32 }, 1, WASM_I64 },
                 { "keys", module_keys, 2, { WASM_I32, WASM_I32 }, 1, WASM_I32 },
                 { "resource_name", module_resource_name, 2, { WASM_I32, WASM_I32 }, 1, WASM_I32 },
+                { "metadata", module_metadata, 6, { WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32 }, 1, WASM_I32 },
                 { "global", module_global, 5, { WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32 }, 1, WASM_I32 },
                 { "emit", module_emit, 6, { WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32 }, 1, WASM_I32 },
                 { "next_event", module_next_event, 2, { WASM_I32, WASM_I32 }, 1, WASM_I32 },

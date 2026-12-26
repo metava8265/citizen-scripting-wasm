@@ -226,6 +226,18 @@ pub fn get_current_resource_name() -> str needs { Host } {
         std.text.from_utf8_lossy(out[0..size])
 }
 
+pub fn get_resource_metadata(resource: str, key: str) -> Option<str> needs { Host } {
+        let out = Vec.new<u8>()
+        for _ in 0..1024 {
+                out.push(0)
+        }
+        let size = Host.metadata(std.bytes.of_str(resource), std.bytes.of_str(key), mut out)
+        if size < 0 {
+                return .None
+        }
+        .Some(std.text.from_utf8_lossy(out[0..std.num.min(size.to_u64(), out.len())]))
+}
+
 pub fn get_invoking_resource() -> str needs { Host } {
         let s = take_sdk()
         defer { put_sdk(move s) }

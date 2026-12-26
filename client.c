@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
+#include <dbghelp.h>
 #include <psapi.h>
 #include <tlhelp32.h>
 
@@ -365,15 +366,88 @@ uintptr_t client_find_game(void)
         return 0;
 }
 
-static void client_tick(void *context)
+static LPTOP_LEVEL_EXCEPTION_FILTER client_filter_below;
+static LPTOP_LEVEL_EXCEPTION_FILTER (WINAPI *client_filter_set)(LPTOP_LEVEL_EXCEPTION_FILTER);
+static uintptr_t client_game_base;
+static volatile LONG client_crashing;
+
+static LONG WINAPI client_crashed(EXCEPTION_POINTERS *pointers)
 {
-        if (*(const s32 *)((const u8 *)context + 0x10) < 0 || !TryAcquireSRWLockExclusive(&client_tick_lock)) {
+        LONG verdict = client_filter_below ? client_filter_below(pointers) : EXCEPTION_CONTINUE_SEARCH;
+        if (verdict == EXCEPTION_CONTINUE_EXECUTION || InterlockedExchange(&client_crashing, 1)) {
+                return verdict;
+        }
+        SYSTEMTIME now;
+        GetLocalTime(&now);
+        wchar_t name[64];
+        wchar_t path[600];
+        _snwprintf(name, sizeof name / sizeof *name, L"crash-%04u%02u%02u-%02u%02u%02u.dmp", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
+        _snwprintf(path, sizeof path / sizeof *path, L"%ls\\crashes", client_folder);
+        CreateDirectoryW(path, NULL);
+        _snwprintf(path, sizeof path / sizeof *path, L"%ls\\crashes\\%ls", client_folder, name);
+        HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        MINIDUMP_EXCEPTION_INFORMATION exception = { .ThreadId = GetCurrentThreadId(), .ExceptionPointers = pointers, .ClientPointers = FALSE };
+        bool saved = file != INVALID_HANDLE_VALUE && MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), file, (MINIDUMP_TYPE)(MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules), &exception, NULL, NULL);
+        if (file != INVALID_HANDLE_VALUE) {
+                CloseHandle(file);
+        }
+        uintptr_t at = (uintptr_t)pointers->ExceptionRecord->ExceptionAddress;
+        uintptr_t game_end = client_game_base ? client_game_base + *(const u32 *)(client_game_base + *(const u32 *)(client_game_base + 0x3C) + 0x50) : 0;
+        wchar_t owner[260] = L"an unknown module";
+        uintptr_t start = 0;
+        HMODULE module = NULL;
+        if (at >= client_game_base && at < game_end) {
+                wcscpy(owner, L"game");
+                start = client_game_base;
+        } else if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)at, &module) && GetModuleFileNameW(module, path, sizeof path / sizeof *path)) {
+                wchar_t *cut = wcsrchr(path, L'\\');
+                wcsncpy(owner, cut ? cut + 1 : path, sizeof owner / sizeof *owner - 1);
+                start = (uintptr_t)module;
+        }
+        char line[1024];
+        int length = snprintf(line, sizeof line, "%02u:%02u:%02u.%03u ERROR The game crashed with code 0x%08lX at %ls+0x%llX%s%s%s, %s%ls\n", now.wHour, now.wMinute, now.wSecond, now.wMilliseconds, pointers->ExceptionRecord->ExceptionCode, owner, (u64)(at - start), module_running ? " while " : "", module_running ? module_running->folder : "", module_running ? " ran" : "", saved ? "the crash dump is crashes/" : "the crash dump couldn't be written", saved ? name : L"");
+        DWORD wrote = 0;
+        if (client_log_file != INVALID_HANDLE_VALUE && length > 0) {
+                WriteFile(client_log_file, line, (DWORD)(length < (int)sizeof line ? length : (int)sizeof line - 1), &wrote, NULL);
+        }
+        return verdict;
+}
+
+static LPTOP_LEVEL_EXCEPTION_FILTER WINAPI client_filter_from_game(LPTOP_LEVEL_EXCEPTION_FILTER filter)
+{
+        LPTOP_LEVEL_EXCEPTION_FILTER previous = client_filter_set(filter);
+        LPTOP_LEVEL_EXCEPTION_FILTER below = SetUnhandledExceptionFilter(client_crashed);
+        if (below != client_crashed) {
+                client_filter_below = below;
+        }
+        return previous;
+}
+
+static bool client_write(u8 *at, u64 value)
+{
+        DWORD old = 0;
+        if (!VirtualProtect(at, 8, PAGE_EXECUTE_READWRITE, &old)) {
+                return false;
+        }
+        InterlockedExchange64((volatile LONG64 *)at, (LONG64)value);
+        VirtualProtect(at, 8, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), at, 8);
+        return true;
+}
+
+void client_tick(void *context)
+{
+        if ((context && *(const s32 *)((const u8 *)context + 0x10) < 0) || !TryAcquireSRWLockExclusive(&client_tick_lock)) {
                 return;
         }
         s64 frame = -1;
         s64 thread = -1;
         bool run = false;
-        if (natives_frame(&frame, &thread)) {
+        if (!context) {
+                natives_frame(&frame, &thread);
+                run = frame != client_last_frame;
+                client_last_frame = frame;
+        } else if (!natives_thread_alive() && natives_frame(&frame, &thread)) {
                 size_t at = 0;
                 while (at < client_seen_count && client_seen[at].thread != thread) {
                         at++;
@@ -406,10 +480,21 @@ static void client_tick(void *context)
                         client_elect_from = -1;
                         client_seen_count = 0;
                 }
+                if (run) {
+                        natives_thread_start();
+                }
         }
         if (run) {
                 if (!client_loaded) {
                         client_loaded = true;
+                        client_filter_below = SetUnhandledExceptionFilter(client_crashed);
+                        const u8 *call = (const u8 *)(client_game_base + 0x2474600);
+                        u8 *slot = (u8 *)(client_game_base + 0x67939C8);
+                        bool known = call[0] == 0xFF && call[1] == 0x15 && call + 6 + *(const s32 *)(call + 2) == slot;
+                        client_filter_set = known ? *(LPTOP_LEVEL_EXCEPTION_FILTER (WINAPI **)(LPTOP_LEVEL_EXCEPTION_FILTER))slot : NULL;
+                        if (!client_filter_set || !client_write(slot, (u64)(uintptr_t)client_filter_from_game)) {
+                                client_log(LOG_WARN, "The game crash filter call isn't where build 930.048.020 has it, so crash dumps stop once the game sets its own filter");
+                        }
                         wchar_t resources[520];
                         wchar_t path[520];
                         char *text = NULL;
@@ -554,18 +639,6 @@ static void client_tick(void *context)
         ReleaseSRWLockExclusive(&client_tick_lock);
 }
 
-static bool client_write(u8 *at, u64 value)
-{
-        DWORD old = 0;
-        if (!VirtualProtect(at, 8, PAGE_EXECUTE_READWRITE, &old)) {
-                return false;
-        }
-        InterlockedExchange64((volatile LONG64 *)at, (LONG64)value);
-        VirtualProtect(at, 8, old, &old);
-        FlushInstructionCache(GetCurrentProcess(), at, 8);
-        return true;
-}
-
 u8 *client_page_near(const u8 *code)
 {
         u8 *page = NULL;
@@ -630,6 +703,7 @@ static DWORD WINAPI client_watch(void *unused)
                                 client_pending_size = 0;
                                 ReleaseSRWLockExclusive(&client_log_lock);
                                 client_log(LOG_INFO, "Found game image (0x%llx)", (u64)base);
+                                client_game_base = base;
                         }
                         if (natives_install(base)) {
                                 u8 *handler = (u8 *)(base + 0x4504480);

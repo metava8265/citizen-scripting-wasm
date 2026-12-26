@@ -3,6 +3,7 @@
 Resource
 {
         engine::log("cpptest started as", engine::getCurrentResourceName());
+        engine::log("version", engine::getResourceMetadata("", "version").value_or("none"), "author", engine::getResourceMetadata("", "author").value_or("none"), "bloodtest version", engine::getResourceMetadata("bloodtest", "version").value_or("none"), "missing", engine::getResourceMetadata("", "missing").value_or("none"));
         engine::log("joaat adder", engine::joaat("adder"), "GET_HASH_KEY adder", (uint32_t)MISC::GET_HASH_KEY("adder"));
         engine::onKeyDown([](int vk) {
                 if (vk == 0x74) {
@@ -19,6 +20,7 @@ Resource
                 engine::log("greeted by", who, "from", engine::getInvokingResource());
         });
         engine::setInterval(5000, [] {
+                engine::log("this script hash", (uint32_t)SCRIPT::GET_HASH_OF_THIS_SCRIPT_NAME(), "shared is", engine::joaat("shared"), "thread", SCRIPT::GET_ID_OF_THIS_THREAD());
                 engine::Result pong = engine::callExport("bloodtest", "ping");
                 engine::log("bloodtest's ping export answered", pong.ok ? pong.value.asText() : pong.error);
         });

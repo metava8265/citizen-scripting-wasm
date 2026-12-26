@@ -35,6 +35,11 @@ static size_t natives_count;
 static uintptr_t natives_base;
 static bool natives_globals_known;
 static bool natives_frame_known;
+static bool natives_own_known;
+static u8 *natives_own;
+static u8 *natives_own_spare;
+static u32 natives_own_tried;
+static bool natives_own_warned;
 static u32 natives_tls_index = UINT32_MAX;
 
 static bool natives_matches(uintptr_t at, const short *pattern, size_t count)
@@ -180,6 +185,138 @@ static u32 natives_lock_depth(uintptr_t block, uintptr_t lock)
         u32 me = *(const u32 *)(block + 0x1454);
         u64 word = *(const u64 *)lock;
         return me != UINT32_MAX && (u32)(word >> 32) == me ? *(const u32 *)(lock + 0x10) : 0;
+}
+
+static u8 *natives_own_free(u8 *thread, u32 flags)
+{
+        (void)flags;
+        return thread;
+}
+
+static void natives_own_update(u8 *thread, u32 budget)
+{
+        (void)thread;
+        (void)budget;
+        client_tick(NULL);
+}
+
+static u8 **natives_own_entry(void)
+{
+        u8 **pool = *(u8 ***)(natives_base + 0x9DF7858);
+        u16 count = *(const u16 *)(natives_base + 0x9DF7860);
+        for (u32 i = 0; pool && natives_own && i < count; i++) {
+                if (pool[i] == natives_own) {
+                        return &pool[i];
+                }
+        }
+        return NULL;
+}
+
+static u64 natives_own_kill(u8 *thread)
+{
+        u64 result = ((u64 (*)(u8 *))(natives_base + 0x159D6F0))(thread);
+        u8 **entry = natives_own_entry();
+        if (*(const u32 *)(thread + 0x348) == 0 && thread[0x344] == 7 && natives_own_spare && entry) {
+                *entry = natives_own_spare;
+                natives_own_spare = NULL;
+                client_log(LOG_INFO, "The game ended the scripthook script thread, so it is made again");
+        }
+        return result;
+}
+
+bool natives_thread_alive(void)
+{
+        static bool checked;
+        if (!checked) {
+                checked = true;
+                static const u32 thread_slots[] = { 0x29D1620, 0x1C18340, 0x29D1650, 0x29D1780, 0x29D1840, 0x0114CC0, 0x1994020, 0x29D1880, 0x29D1890, 0x29D18A0, 0x159D6F0, 0x0004870, 0x50E4F60 };
+                static const u8 thread_start[] = { 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x31, 0xC0, 0x85, 0xC9, 0x0F, 0x84, 0xB0, 0x00, 0x00, 0x00, 0x66, 0x83, 0x3D, 0x17, 0xB8, 0x00, 0x06, 0x00, 0x0F, 0x84, 0xA2, 0x00, 0x00, 0x00, 0x48, 0x89, 0xD6, 0x89, 0xCF, 0x31, 0xDB, 0x48, 0x8B, 0x05, 0xFB, 0xB7, 0x00, 0x06 };
+                static const u8 thread_id_next[] = { 0x8B, 0x05, 0xCE, 0xE0, 0xE7, 0x02, 0x89, 0xFA, 0x49, 0x89, 0xF0, 0x8D, 0x48, 0x01, 0x89, 0x0D, 0xC0, 0xE0, 0xE7, 0x02, 0x89, 0x83, 0x48, 0x03, 0x00, 0x00 };
+                static const u8 thread_make[] = { 0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCE, 0xE8, 0xA2, 0x02, 0x00, 0x00 };
+                natives_own_known = memcmp((const void *)(natives_base + 0x3DEC030), thread_start, sizeof thread_start) == 0 && memcmp((const void *)(natives_base + 0x3DEC0C8), thread_id_next, sizeof thread_id_next) == 0 && memcmp((const void *)(natives_base + 0x17CAD10), thread_make, sizeof thread_make) == 0;
+                for (size_t i = 0; i < sizeof thread_slots / sizeof *thread_slots && natives_own_known; i++) {
+                        natives_own_known = ((const uintptr_t *)(natives_base + 0x6308290))[i] == natives_base + thread_slots[i];
+                }
+                if (!natives_own_known) {
+                        client_log(LOG_WARN, "The game script thread code isn't where build 930.048.020 has it, so resources run inside a game script instead of their own");
+                }
+        }
+        if (!natives_own_known) {
+                return false;
+        }
+        if (natives_own_spare && natives_own_entry()) {
+                return true;
+        }
+        if (natives_own_spare) {
+                natives_own_spare = NULL;
+                client_log(LOG_INFO, "The game rebuilt its script thread pool, so the scripthook script thread is made again");
+        }
+        return false;
+}
+
+void natives_thread_start(void)
+{
+        u32 frame = *(const u32 *)(natives_base + 0xABBEF44);
+        if (natives_own_tried && frame - natives_own_tried < 60) {
+                return;
+        }
+        natives_own_tried = frame | 1;
+        const char *why = NULL;
+        uintptr_t block = natives_block();
+        NativeHolder *holder = block ? *(NativeHolder *const *)(block + 0x1478) : NULL;
+        u8 *carrier = holder ? holder->thread : NULL;
+        u8 *program = carrier ? *(u8 *const *)(carrier + 0x270) : NULL;
+        u32 parts = program ? *(const u32 *)(program + 0x144) : 0;
+        __try {
+                u8 **pool = *(u8 ***)(natives_base + 0x9DF7858);
+                u16 count = *(const u16 *)(natives_base + 0x9DF7860);
+                u32 slot = count;
+                for (u32 i = 0; pool && i < count && slot == count; i++) {
+                        slot = pool[i] && pool[i] != natives_own && *(const u32 *)(pool[i] + 0x348) == 0 ? i : count;
+                }
+                const uintptr_t *manager = *(const uintptr_t *const *)(natives_base + 0xAAD5EB0);
+                if (!program || (parts > 1 && !((void *(*)(u8 *))(*(const uintptr_t *const *)program)[1])(program))) {
+                        why = "the game script it runs inside has no program to carry";
+                } else if (!manager || manager[15] != natives_base + 0x1876350) {
+                        why = "the game script handler manager isn't set up yet";
+                } else if (slot == count) {
+                        why = "the game script thread pool has no free thread";
+                } else {
+                        if (!natives_own) {
+                                natives_own = VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                                ((void (*)(u8 *, u64))(natives_base + 0x17CAD10))(natives_own, 0);
+                                uintptr_t *table = (uintptr_t *)(natives_own + 0x600);
+                                memcpy(table, (const uintptr_t *)(natives_base + 0x6308290) - 1, 14 * sizeof *table);
+                                table[1] = (uintptr_t)natives_own_free;
+                                table[4] = (uintptr_t)natives_own_update;
+                                table[11] = (uintptr_t)natives_own_kill;
+                                *(uintptr_t *)natives_own = (uintptr_t)(table + 1);
+                        }
+                        u32 *next = (u32 *)(natives_base + 0x6C6A19C);
+                        *(u32 *)(natives_own + 0x348) = (*next)++;
+                        u64 entry[8] = { 1 };
+                        ((void (*)(u8 *, u32, u64 *))(natives_base + 0x1C18340))(natives_own, *(const u32 *)(carrier + 0x2B8), entry);
+                        if (*(const u32 *)(natives_own + 0x348) == 0) {
+                                why = "the game didn't take the program of the game script it runs inside";
+                        } else {
+                                natives_own[0x344] = 2;
+                                natives_own_spare = pool[slot];
+                                pool[slot] = natives_own;
+                                ((void (*)(u8 *))(natives_base + 0x17CAE00))(natives_own);
+                                ((void (*)(uintptr_t, u8 *))manager[15])(natives_base + 0xAAD5EB0, natives_own);
+                                why = *(void *const *)(natives_own + 0x378) ? NULL : "the game script handler manager didn't take the thread";
+                        }
+                }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+                why = "making it faulted";
+        }
+        if (!why) {
+                natives_own_warned = false;
+                client_log(LOG_INFO, "Resources run on their own game script thread %u, carrying the program 0x%08X", *(const u32 *)(natives_own + 0x348), *(const u32 *)(natives_own + 0x2B8));
+        } else if (!natives_own_warned) {
+                natives_own_warned = true;
+                client_log(LOG_WARN, "The scripthook script thread couldn't be made (%s), so resources run inside a game script until it can", why);
+        }
 }
 
 bool natives_call(u64 hash, u64 *args, u32 count, u64 results[4])

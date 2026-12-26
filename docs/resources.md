@@ -8,7 +8,7 @@ See [ext/examples/resources](../ext/examples/resources) for one example per lang
 
 1. On the first frame, every resource loads in load order and its start runs.
 2. Every frame, every resource ticks.
-3. Natives run on the script thread of the game.
+3. Natives run on a game script thread of their own.
 
 ### Resource folder
 
@@ -33,6 +33,10 @@ A resource may use 64 MB of memory. Ask for more with `memory`, in MB, up to 409
 entry = main.wasm
 memory = 256
 ```
+
+Other keys are metadata, such as `version` or `author`.
+
+An empty resource name reads the metadata of the resource asking.
 
 ### Building
 
@@ -92,6 +96,7 @@ The `Resource` block runs once when the resource starts.
 | `engine::addExport(name, fn)` | Let other resources call `fn` |
 | `engine::callExport(resource, name, args...)` | Call an export, returns a `Result` |
 | `engine::getCurrentResourceName()` | The folder name of this resource |
+| `engine::getResourceMetadata(resource, key)` | A `resource.ini` value, empty if missing |
 | `engine::getInvokingResource()` | The resource that sent the event |
 
 `on` and `once` return a function that stops listening.
@@ -174,6 +179,7 @@ Answer an `.Export` event with `engine.answer(value)`.
 | `engine.add_export(name)` | Let other resources call `name` |
 | `engine.call_export(resource, name, args)` | Call an export, returns an `Answer` |
 | `engine.get_current_resource_name()` | The folder name of this resource |
+| `engine.get_resource_metadata(resource, key)` | A `resource.ini` value, `.None` if missing |
 | `engine.get_invoking_resource()` | The resource that sent the event |
 
 `Answer` has `ok`, `value`, and a `code` and `message` when `ok` is false.
