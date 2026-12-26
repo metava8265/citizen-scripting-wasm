@@ -34,4 +34,3 @@ The scripthook has three parts: the mod loader, the resource runtime and the ove
 - Mods are read at start-up, so changed mods need a game restart.
 - `.merge` files only work inside archive folders such as `common.rpf/`.
 - `.merge` files can change and add entries, not remove them.
-- Resources have no memory limit of their own yet.

@@ -210,7 +210,14 @@ static bool client_read_resource(Resource *resource, const wchar_t *resources, c
                 return false;
         }
         client_ini_find(text, "resource", "entry", resource->entry, sizeof resource->entry);
+        char memory[16] = "";
+        client_ini_find(text, "resource", "memory", memory, sizeof memory);
         free(text);
+        resource->memory_limit = memory[0] ? (u32)strtoul(memory, NULL, 10) : 64;
+        if (resource->memory_limit == 0 || resource->memory_limit > 4096) {
+                client_log(LOG_WARN, "%s's resource.ini asks for memory = %s MB, but it takes 1 to 4096, so 64 is used", resource->folder, memory);
+                resource->memory_limit = 64;
+        }
         if (!resource->entry[0]) {
                 client_log(LOG_WARN, "%s's resource.ini has no entry = <file>.wasm, so it is not loaded", resource->folder);
                 return false;

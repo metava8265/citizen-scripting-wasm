@@ -26,6 +26,14 @@ resources/
 entry = main.wasm
 ```
 
+A resource may use 64 MB of memory. Ask for more with `memory`, in MB, up to 4096:
+
+```ini
+[resource]
+entry = main.wasm
+memory = 256
+```
+
 ### Building
 
 ```powershell

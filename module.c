@@ -487,6 +487,10 @@ bool module_load(Resource *resource)
         };
         static wasm_functype_t *types[sizeof imports / sizeof *imports];
         resource->store = wasmtime_store_new(module_engine, NULL, NULL);
+        wasmtime_store_limiter(resource->store, (int64_t)resource->memory_limit << 20, -1, -1, -1, -1);
+        if (resource->memory_limit != 64) {
+                client_log(LOG_INFO, "%s may use up to %u MB of memory", resource->folder, resource->memory_limit);
+        }
         wasmtime_context_t *context = wasmtime_store_context(resource->store);
         wasmtime_context_set_epoch_deadline(context, 50);
         resource->linker = wasmtime_linker_new(module_engine);
