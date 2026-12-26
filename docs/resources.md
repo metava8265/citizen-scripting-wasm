@@ -89,6 +89,7 @@ The `Resource` block runs once when the resource starts.
 | `engine::emitTo(resource, name, args...)` | Send an event to one resource |
 | `engine::addExport(name, fn)` | Let other resources call `fn` |
 | `engine::callExport(resource, name, args...)` | Call an export, returns a `Result` |
+| `engine::getCurrentResourceName()` | The folder name of this resource |
 | `engine::getInvokingResource()` | The resource that sent the event |
 
 `on` and `once` return a function that stops listening.
@@ -166,6 +167,7 @@ Answer an `.Export` event with `engine.answer(value)`.
 | `engine.emit_to(resource, name, args)` | Send an event to one resource |
 | `engine.add_export(name)` | Let other resources call `name` |
 | `engine.call_export(resource, name, args)` | Call an export, returns an `Answer` |
+| `engine.get_current_resource_name()` | The folder name of this resource |
 | `engine.get_invoking_resource()` | The resource that sent the event |
 
 `Answer` has `ok`, `value`, and a `code` and `message` when `ok` is false.

@@ -3,7 +3,7 @@ namespace resource
 pub struct State { every: u64 }
 
 pub fn start() -> State needs { engine.Host } {
-        engine.log("bloodtest started")
+        engine.log("bloodtest started as ${engine.get_current_resource_name()}")
         engine.log("joaat adder ${engine.joaat("adder")}")
         engine.add_export("ping")
         State { every: engine.set_interval(5000) }

@@ -176,6 +176,15 @@ pub fn is_key_just_pressed(key: u32) -> bool needs { Host } {
         bit_set(s.pressed, key)
 }
 
+pub fn get_current_resource_name() -> str needs { Host } {
+        let out = Vec.new<u8>()
+        for _ in 0..128 {
+                out.push(0)
+        }
+        let size = std.num.min(std.num.max(Host.resource_name(mut out), 0).to_u64(), out.len())
+        std.text.from_utf8_lossy(out[0..size])
+}
+
 pub fn get_invoking_resource() -> str needs { Host } {
         let s = take_sdk()
         defer { put_sdk(move s) }

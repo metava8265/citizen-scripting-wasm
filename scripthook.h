@@ -29,6 +29,7 @@ extern "C" {
         __attribute__((import_module("engine"), import_name("export_return"))) void __engine_export_return(int32_t ok, const char *data, uint32_t size);
         __attribute__((import_module("engine"), import_name("export_result"))) int32_t __engine_export_result(char *out, uint32_t room);
         __attribute__((import_module("engine"), import_name("keys"))) int32_t __engine_keys(uint8_t *out, uint32_t room);
+        __attribute__((import_module("engine"), import_name("resource_name"))) int32_t __engine_resource_name(char *out, uint32_t room);
 }
 
 using Any = uint64_t;
@@ -1235,6 +1236,13 @@ namespace engine {
                 int32_t status = __engine_export_call(resource.data(), (uint32_t)resource.size(), name.data(), (uint32_t)name.size(), data.data(), (uint32_t)data.size());
                 Value value = msgpack::unpack(detail::pulled(__engine_export_result)).value_or(Value());
                 return status == 1 ? Result{ true, std::move(value), "" } : Result{ false, Value(), value.asText() };
+        }
+
+        inline std::string getCurrentResourceName()
+        {
+                char name[128];
+                int32_t size = __engine_resource_name(name, sizeof name);
+                return std::string(name, size > 0 && size <= (int32_t)sizeof name ? (size_t)size : 0);
         }
 
         inline const std::string &getInvokingResource()

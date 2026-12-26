@@ -15,4 +15,5 @@ pub extern service Host {
         fn keep(slot: i32, handle: u64) -> () = "keep";
         fn kept(slot: i32) -> u64 = "kept";
         fn keys(mut out: [u8]) -> i32 = "keys";
+        fn resource_name(mut out: [u8]) -> i32 = "resource_name";
 }
